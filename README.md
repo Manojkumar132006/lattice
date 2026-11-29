@@ -1,63 +1,46 @@
 # Lattice (`lt`)
 
-**AI-Native, Token-Efficient Version Control Engine & Agent Harness**
+**AI-Native Context Layer & Semantic Diff Engine for Coding Agents**
 
-Lattice is a next-generation version control system and agent infrastructure engine. Built to eliminate the impedance mismatch between traditional line-based Git and modern AI agents, Lattice represents source code as **AST Token Trees** rather than flat text files.
+Lattice is an open-source tool co-located with standard Git repositories (inspired by Jujutsu `jj`). It solves the primary bottleneck in agentic software engineering: **context bloat** and **superficial line diff churn**.
 
-Operating as a standalone tool co-located with Git (inspired by Jujutsu `jj`), `lt` works transparently on top of any standard Git host (GitHub, GitLab, Gitea) while slashing AI agent token consumption by up to **90%+**.
-
----
-
-## 🔑 Key Pillars
-
-- **⚡ Co-located Git Compatibility:** Lives alongside `.git/` in any existing repository. Pushes clean, standard Git commits to GitHub/GitLab with zero migration friction.
-- **🧠 Token Trees & AST Logic Hashing:** Parses code into typed syntax trees via Tree-sitter. Cryptographically hashes logic while ignoring whitespace, comments, and formatting churn.
-- **🎯 Embedded MCP Server (`lt mcp`):** Native Model Context Protocol server exposing high-density **Symbol Skeletons** and **Semantic Slices** directly to coding agents (Claude Code, Cursor, Antigravity).
-- **🧪 Harness for Harnesses:** Sub-second ephemeral sandboxes (Copy-on-Write) and deterministic AST diffs designed as the underlying execution substrate for AI evaluation frameworks.
-- **🚀 Zero-Dependency Embedded Storage:** Single standalone Rust binary (`lt`). No background PostgreSQL containers; stores metadata and token graphs locally in `.lt/`.
+Instead of dumping multi-thousand-line files into LLM prompts, Lattice uses Tree-sitter to serve high-density **Symbol Skeletons** and **Semantic Slices** directly to agents via the **Model Context Protocol (MCP)**—slashing token consumption while preserving full syntactic awareness.
 
 ---
 
-## 📂 Repository Architecture
+## 🔑 Core Capabilities
 
-```text
-lattice/
-├── Cargo.toml               # Workspace manifest
-├── GLOSSARY.md              # Ubiquitous domain vocabulary
-├── AGENTS.md                # Agent instructions and skill mappings
-├── docs/
-│   ├── adr/                 # Architecture Decision Records (ADRs 0001-0006)
-│   ├── agents/              # Issue tracker, triage labels, domain layout specs
-│   └── research/            # Deep dives into GitHub Spokes & Cursor Continuity
-└── crates/
-    ├── lt-core/             # Domain entities (Symbol, AstLogicHash, Skeletons)
-    ├── lt-ast/              # Tree-sitter parser & AST logic hashing
-    ├── lt-store/            # Embedded SQLite storage inside .lt/
-    ├── lt-git/              # Git co-location & gix sync bridge
-    ├── lt-mcp/              # Local Model Context Protocol stdio server
-    └── lt-cli/              # The `lt` CLI binary (init, status, diff, skeleton, mcp)
-```
+- **🎯 Embedded MCP Server (`lt mcp`):** Connects natively to Claude Code, Cursor, and any MCP harness over stdio. Serves high-density symbol skeletons (signatures without bodies).
+- **🧠 Semantic Diff & AST Logic Hashing:** Mathematically distinguishes true executable logic changes from cosmetic formatting, Rustfmt/Prettier styling, and comment updates.
+- **⚡ Co-located Git Compatibility:** Operates seamlessly alongside `.git/` in any existing repository. Zero migration friction; your GitHub/GitLab remotes and team workflows remain untouched.
+- **🚀 Zero-Dependency Single Binary (`lt`):** Written in high-performance Rust. No external background databases or Docker containers required.
 
 ---
 
 ## 🛠️ CLI Quickstart
 
 ```bash
-# Initialize Lattice in an existing Git repository
+# Initialize Lattice co-located with an existing Git repository
 lt init
 
-# Check semantic status of AST symbols
-lt status
-
-# Inspect token-level logic diffs (no whitespace churn)
-lt diff
-
-# Extract a high-density token skeleton for an agent
+# Extract a high-density token skeleton for an agent (signatures without bodies)
 lt skeleton src/main.rs
 
-# Start the MCP server for AI agents
+# Inspect semantic logic diffs (ignoring comments and whitespace)
+lt diff
+
+# Start the MCP server for Claude Code / Cursor
 lt mcp
 ```
+
+---
+
+## 📚 Documentation & Architecture
+
+- **[GLOSSARY.md](GLOSSARY.md)**: Ubiquitous domain language.
+- **[docs/adr/](docs/adr/)**: Architectural Decision Records (ADRs 0001–0007).
+- **[docs/specs/](docs/specs/)**: Detailed v1 feature specifications and testing seams.
+- **[docs/research/](docs/research/)**: In-depth systems analysis of GitHub Spokes and Cursor's Continuity engine.
 
 ---
 
