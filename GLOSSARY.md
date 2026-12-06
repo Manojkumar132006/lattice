@@ -1,12 +1,16 @@
 # Lattice Domain Glossary
 
-Lattice (`lt`) is an open-source, Git-compatible, AI-native version control tool and agent harness that stores code as Token Trees to eliminate token waste and accelerate developer and agent workflows.
+Lattice (`lt`) is an open-source, Git-compatible, AI-native Super VCS and codebase infrastructure platform—combining a fast local tool (`lt`) for coding agents with a self-hosted enterprise server (`lt-server`) for company-wide context and concurrent agent sprints.
 
 ## Language
 
 **`lt`**:
-The primary command-line interface and standalone engine for Lattice.
+The primary command-line interface and local engine for Lattice.
 _Avoid_: lattice CLI, lattice-tool
+
+**`lt-server`**:
+The self-hosted enterprise infrastructure daemon providing company-wide context graphs, multi-agent sprint coordination, and scalable Git/CAS storage.
+_Avoid_: lattice cloud, lattice daemon
 
 **Token Tree**:
 A content-addressed Merkle tree of Abstract Syntax Tree nodes and tokens representing source code logic, independent of line breaks and whitespace.
@@ -28,14 +32,34 @@ _Avoid_: Stub, mockup, header file
 A targeted context package provided to an AI agent containing a target **Symbol**, its type signatures, and the signatures of its immediate callers and callees.
 _Avoid_: RAG context, prompt dump, file excerpt
 
+**Agent Workspace**:
+An isolated, Copy-on-Write working copy and operation-log branch assigned to a single coding agent so 10–100+ agents can edit concurrently without stepping on each other.
+_Avoid_: Agent branch, temp folder, checkout
+
+**Semantic Merge**:
+A 3-way merge performed at the **Symbol** and AST node level rather than raw text lines, automatically merging disjoint symbols in the same file and ignoring formatting churn.
+_Avoid_: Git merge, line merge, rebase
+
+**Blast Radius**:
+The transitive set of downstream **Symbols**, call sites, and public API contracts impacted by a proposed logic mutation.
+_Avoid_: Affected files, dependency list
+
+**Promotion Gate**:
+The automated verification checkpoint that runs builds and tests inside a **Devcontainer Sandbox** before an **Agent Workspace** is promoted to a shared branch.
+_Avoid_: CI job, pre-commit hook
+
+**Semantic Pull Request**:
+A proposed code change evaluated and reviewed by mutated **AST Logic Hashes**, public API contract diffs, **Blast Radius**, and **Promotion Gate** proofs rather than line-by-line text diffs.
+_Avoid_: PR, line diff, patch
+
 **Co-located Repository**:
 A working directory containing both `.git/` and `.lt/`, allowing transparent synchronization between standard Git tools and the **Token Tree** engine.
 _Avoid_: Dual repo, hybrid checkout
 
-**Devcontainer Sandbox**:
-An ephemeral, isolated container environment provisioned with Copy-on-Write filesystem snapshots used to compile, test, and verify code before merging.
-_Avoid_: Runner, VM, build server
+**Company-Wide Context Graph**:
+A cross-repository index of **Symbols**, **AST Logic Hashes**, and dependency edges hosted by **`lt-server`** so agents can query across an entire organization's codebase.
+_Avoid_: Monorepo index, global search
 
-**Agent Harness**:
-The internal runtime that orchestrates AI agent tasks, provides **Semantic Slices** via MCP, executes speculative edits in a **Devcontainer Sandbox**, and scores performance.
-_Avoid_: Agent runner, bot framework, test runner
+**Devcontainer Sandbox**:
+An ephemeral, isolated container or Copy-on-Write filesystem environment used to compile, test, and verify speculative agent edits before promotion.
+_Avoid_: Runner, VM, build server

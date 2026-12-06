@@ -1,12 +1,13 @@
-# 06: Reproducible Token Reduction Benchmark Suite
+# 06: Native MCP Server, Enterprise Git Co-Location & `lt-server` Foundation
 
-**What to build:** A reproducible benchmark suite in `benchmarks/token-efficiency` that runs against 3-5 real-world Rust repositories, measuring exact token counts of raw files versus `lt` skeletons to verifiably back up token-reduction claims.
+**What to build:** Complete `lt mcp` (`tools/call` for `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, `lt_workspace_verify`), wire `lt-git` using `gix` for local Git-binary-independent object/ref/diff operations (`refs/lattice/*` + `SemanticPullRequest` briefs) with an optional `git` CLI fallback for remote `push`/auth/LFS/hooks/signing, and scaffold `lt-server` for self-hosted company-wide context graphs and multi-agent sprint coordination.
 
-**Blocked by:** 04: Local Model Context Protocol Server (`lt mcp`)
+**Blocked by:** 04: Symbol-Level 3-Way Semantic Merge, 05: Ephemeral CoW Verification Sandbox
 
 **Status:** ready-for-agent
 
-## Sub-Tickets / Implementation Tasks
-- [ ] **6.1: Fast Tokenizer Setup:** Add `tiktoken-rs` (cl100k_base / o200k_base tokenizers used by modern LLMs) to a `benchmarks/` harness.
-- [ ] **6.2: Benchmark Matrix Runner:** Script that takes 3 popular open-source Rust files (e.g. from `tokio`, `ripgrep`, `axum`), counts raw tokens, generates `lt skeleton`, and counts skeleton tokens.
-- [ ] **6.3: Automated Benchmark Report:** Automatically generate a Markdown table showing: `File | Raw Tokens | Skeleton Tokens | % Reduction`.
+## Acceptance Criteria
+- [ ] `lt mcp` handles `tools/call` end-to-end over stdio JSON-RPC 2.0 with deterministic `tools/list` ordering, stable `SymbolSkeleton` serialization, and reversible stubs for superseded tool outputs (KV prefix-cache preservation).
+- [ ] `lt-git` uses `gix` in-process for local object/tree/diff reads & atomic `refs/lattice/*` writes (zero `git` binary dependency locally), with an optional `git` CLI subprocess fallback for remote `push`/auth/LFS/hooks/signing.
+- [ ] `lt-server` crate scaffolded with HTTP/SSE MCP, shared org/repo prefix + append-only `AgentWorkspace` suffix + scoped `cache_salt` / `prompt_cache_key` isolation, and Git Smart HTTP / S3 WAL storage traits.
+- [ ] Reproducible token-reduction & prefix-cache-hit benchmark suite measures raw vs. skeleton token counts and cache hit rates across real Rust repositories.

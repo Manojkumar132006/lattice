@@ -6,8 +6,6 @@ license.workspace = true
 
 [dependencies]
 lt-core.workspace = true
-tree-sitter.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
-tracing.workspace = true

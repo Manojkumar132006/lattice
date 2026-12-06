@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
 
 /// Supported programming languages in Lattice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,6 +26,31 @@ pub enum SymbolKind {
     Constant,
 }
 
+/// Content-addressed SHA-256 object identifier (64 lowercase hex characters).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ObjectHash(pub String);
+
+impl ObjectHash {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Validates that the hash is a 64-character lowercase hexadecimal string.
+    pub fn is_valid(&self) -> bool {
+        self.0.len() == 64
+            && self
+                .0
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+impl fmt::Display for ObjectHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Cryptographic hash representing the executable logic of an AST node,
 /// independent of whitespace, comments, and formatting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,6 +60,41 @@ impl AstLogicHash {
     pub fn new(hash: impl Into<String>) -> Self {
         Self(hash.into())
     }
+}
+
+/// A content-addressed Merkle node in Lattice's Token Tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenNode {
+    /// Raw file or symbol byte payload stored in the CAS.
+    Blob { content_hash: ObjectHash },
+    /// Directory / module tree mapping sorted names to child `TokenNode` hashes.
+    Tree {
+        entries: BTreeMap<String, ObjectHash>,
+    },
+    /// Semantic symbol map for a single file, keyed by symbol ID.
+    SymbolTree {
+        file_path: String,
+        symbols: BTreeMap<String, AstLogicHash>,
+    },
+}
+
+/// An isolated working copy assigned to a single coding agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorkspace {
+    pub workspace_id: String,
+    pub agent_id: String,
+    pub base_tree: ObjectHash,
+    pub head_tree: ObjectHash,
+    pub verified: bool,
+}
+
+/// Automated semantic version impact computed from public API contract diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SemVerImpact {
+    None,
+    Patch,
+    Minor,
+    Major,
 }
 
 /// A discrete named symbol within a source file.

@@ -1,12 +1,13 @@
-# 05: AST Logic Hashing & Semantic Diff (`lt diff`)
+# 05: Ephemeral CoW Verification Sandbox & Promotion Gate (`lt-sandbox`)
 
-**What to build:** AST normalization that ignores whitespace, indentation, comments, and internal local variable renames to generate deterministic `AstLogicHash`es. Exposes `lt diff` to display only true logic mutations without formatting churn.
+**What to build:** A new `lt-sandbox` crate that materializes an `AgentWorkspace` into an isolated Copy-on-Write filesystem snapshot (APFS `clonefile` / Linux `reflink` / OverlayFS, with OCI/Devcontainer adapter), executes build and test commands, and attaches a cryptographic `PromotionGate` attestation before changes can promote to a shared branch.
 
-**Blocked by:** 03: High-Density Symbol Skeleton Generation & CLI (`lt skeleton`)
+**Blocked by:** 02: Multi-Agent Workspaces & Operation Log
 
 **Status:** ready-for-agent
 
-## Sub-Tickets / Implementation Tasks
-- [ ] **5.1: AST Normalizer (Noise Elimination):** Given an AST node, extract only syntactic tokens, skipping line comments (`//`), block comments (`/* */`), and whitespace.
-- [ ] **5.2: SHA-256 Logic Hasher:** Hash the normalized token sequence to produce an `AstLogicHash`.
-- [ ] **5.3: Semantic Diff CLI (`lt diff`):** Compare current file symbols against previous versions. Flag symbols where AST hash changed as `[MODIFIED LOGIC]`, and flag symbols where only text lines changed but AST hash is identical as `[REFORMATTED / NO LOGIC CHANGE]`.
+## Acceptance Criteria
+- [ ] `lt-sandbox` crate added to Cargo workspace with a `SandboxBackend` trait.
+- [ ] Local CoW snapshot backend isolates speculative edits and tears down cleanly on completion.
+- [ ] `lt verify <workspace>` runs configured test/build checks and records a signed `PromotionGate` result in the operation log.
+- [ ] Unverified workspaces are blocked from promoting to protected branches.

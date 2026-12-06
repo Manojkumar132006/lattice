@@ -1,13 +1,13 @@
-# 02: Tree-sitter Rust Symbol Extraction (`lt-ast`)
+# 02: Multi-Agent Workspaces & Operation Log (`lt-core` / `lt-store`)
 
-**What to build:** Integration of the Tree-sitter Rust grammar to parse source code into Concrete Syntax Trees, extracting discrete `Symbol` entities (functions, methods, structs, traits, enums) with their exact byte ranges, identifiers, and exported visibility.
+**What to build:** Lightweight, isolated `AgentWorkspace`s backed by an append-only Operation Log so 10–100+ coding agents can work concurrently on the same repository without overwriting each other's working trees or polluting Git branches.
 
-**Blocked by:** None (can start immediately)
+**Blocked by:** 01: Content-Addressed Object & Token-Tree Store
 
 **Status:** ready-for-agent
 
-## Sub-Tickets / Implementation Tasks
-- [ ] **2.1: Tree-sitter Parser Setup:** Add `tree-sitter` and `tree-sitter-rust` crates to `lt-ast`. Initialize a `Parser` and parse a simple Rust string into a syntax tree (`Tree`).
-- [ ] **2.2: Declarative Pattern Matching:** Write a Tree-sitter query (`.scm` pattern) matching `(function_item name: (identifier) @fn.name)` and `(struct_item name: (type_identifier) @struct.name)`.
-- [ ] **2.3: Visibility & Metadata Extraction:** Inspect preceding `visibility_modifier` (e.g. `pub`). Extract byte offsets (`start_byte`, `end_byte`) and signature strings into `lt_core::Symbol`.
-- [ ] **2.4: Unit Tests:** Add comprehensive tests asserting accurate symbol extraction across sample Rust functions, structs, and impl blocks.
+## Acceptance Criteria
+- [ ] `AgentWorkspace`, `Revision`, and `Operation` domain models defined in `lt-core`.
+- [ ] Append-only operation log persisted in `.lt/oplog/` (or embedded store) recording every workspace creation, snapshot, and promotion.
+- [ ] `lt ws create <agent-id>` creates an isolated workspace pinned to a base `TokenTree` root hash.
+- [ ] `lt ws list` and `lt ws status <agent-id>` report active concurrent workspaces without touching `.git/HEAD`.

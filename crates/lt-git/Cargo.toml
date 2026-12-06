@@ -7,4 +7,3 @@ license.workspace = true
 [dependencies]
 lt-core.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
