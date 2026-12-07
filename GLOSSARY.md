@@ -33,8 +33,16 @@ A targeted context package provided to an AI agent containing a target **Symbol*
 _Avoid_: RAG context, prompt dump, file excerpt
 
 **Agent Workspace**:
-An isolated, Copy-on-Write working copy and operation-log branch assigned to a single coding agent so 10–100+ agents can edit concurrently without stepping on each other.
+An isolated, Copy-on-Write working copy and **Operation Log** branch assigned to a single coding agent so 10–100+ agents can edit concurrently without stepping on each other.
 _Avoid_: Agent branch, temp folder, checkout
+
+**Operation**:
+An immutable, content-addressed record of a state transition (such as workspace creation, snapshot, verification, or promotion) linked to its preceding **Operation**.
+_Avoid_: Commit, log line, event
+
+**Operation Log**:
+The append-only causal chain of **Operations** tracking how **Agent Workspaces** and shared branches evolve over time.
+_Avoid_: Git log, audit table, history file
 
 **Semantic Merge**:
 A 3-way merge performed at the **Symbol** and AST node level rather than raw text lines, automatically merging disjoint symbols in the same file and ignoring formatting churn.
