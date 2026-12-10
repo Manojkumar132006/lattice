@@ -23,7 +23,8 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Content-addressed object store commands (put / get)
+    /// Content-addressed object store plumbing (hidden from main help)
+    #[command(hide = true)]
     Cas {
         #[command(subcommand)]
         action: CasCommands,
