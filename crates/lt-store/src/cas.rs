@@ -22,6 +22,15 @@ pub enum StoreError {
         actual: ObjectHash,
     },
 
+    #[error("invalid workspace id: {0}")]
+    InvalidWorkspaceId(String),
+
+    #[error("workspace already exists: {0}")]
+    WorkspaceAlreadyExists(String),
+
+    #[error("workspace not found: {0}")]
+    WorkspaceNotFound(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

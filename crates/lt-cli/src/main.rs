@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use lt_ast::AstEngine;
-use lt_core::{Language, ObjectHash};
+use lt_core::{Language, ObjectHash, OperationKind};
 use lt_git::GitBridge;
 use lt_mcp::McpServer;
-use lt_store::ObjectStore;
+use lt_store::{ObjectStore, WorkspaceStore};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,11 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Manage isolated multi-agent workspaces and operation logs
+    Ws {
+        #[command(subcommand)]
+        action: WsCommands,
+    },
     /// Content-addressed object store plumbing (hidden from main help)
     #[command(hide = true)]
     Cas {
@@ -40,11 +45,35 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum WsCommands {
+    /// Create an isolated workspace for an agent pinned to a TokenTree snapshot
+    Create {
+        agent_id: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List all active agent workspaces
+    List,
+    /// Show workspace status and its CAS-chained operation history
+    Status { workspace_id: String },
+    /// Record a new TokenTree snapshot into a workspace's operation log
+    Snapshot {
+        workspace_id: String,
+        #[arg(short, long, default_value = "snapshot")]
+        message: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum CasCommands {
     /// Store a file in the content-addressed object store and print its SHA-256 hash
     Put { file: PathBuf },
     /// Retrieve an object by SHA-256 hash, verify integrity, and write to stdout
     Get { hash: String },
+}
+
+fn short_hash(hash: &ObjectHash) -> &str {
+    &hash.as_str()[..12]
 }
 
 #[tokio::main]
@@ -54,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Init { path } => {
             let lt_dir = path.join(".lt");
-            ObjectStore::open(&lt_dir)?;
+            WorkspaceStore::open(&lt_dir)?;
 
             let is_git = GitBridge::is_git_repo(&path);
             let mode = if is_git {
@@ -65,8 +94,76 @@ async fn main() -> anyhow::Result<()> {
 
             println!("Initialized Lattice (.lt) repository in {}", path.display());
             println!("  Mode: {}", mode);
-            println!("  Storage: Content-addressed object store (.lt/objects)");
-            println!("  Next: Run `lt cas put <file>` or `lt skeleton <file>`");
+            println!("  Storage: Content-addressed object store (.lt/objects) + workspaces");
+            println!("  Next: Run `lt ws create <agent-id>` or `lt skeleton <file>`");
+        }
+        Commands::Ws { action } => {
+            let root = Path::new(".");
+            let lt_dir = root.join(".lt");
+            if !lt_dir.exists() {
+                anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+            }
+            let store = WorkspaceStore::open(&lt_dir)?;
+
+            match action {
+                WsCommands::Create { agent_id, name } => {
+                    let ws = store.create_workspace(root, &agent_id, name.as_deref())?;
+                    println!(
+                        "Created workspace '{}' for agent '{}'",
+                        ws.workspace_id, ws.agent_id
+                    );
+                    println!("  base_tree: {}", short_hash(&ws.base_tree));
+                    println!("  head_op:   {}", short_hash(&ws.head_op));
+                }
+                WsCommands::List => {
+                    let workspaces = store.list_workspaces()?;
+                    if workspaces.is_empty() {
+                        println!("No active workspaces. Run `lt ws create <agent-id>`.");
+                    } else {
+                        for ws in workspaces {
+                            let status = if ws.verified { "verified" } else { "unverified" };
+                            println!(
+                                "{}  agent={}  head_tree={}  [{}]",
+                                ws.workspace_id,
+                                ws.agent_id,
+                                short_hash(&ws.head_tree),
+                                status
+                            );
+                        }
+                    }
+                }
+                WsCommands::Status { workspace_id } => {
+                    let ws = store.get_workspace(&workspace_id)?;
+                    let history = store.workspace_history(&workspace_id)?;
+                    println!("Workspace: {} (agent: {})", ws.workspace_id, ws.agent_id);
+                    println!("  base_tree: {}", short_hash(&ws.base_tree));
+                    println!("  head_tree: {}", short_hash(&ws.head_tree));
+                    println!("  head_op:   {}", short_hash(&ws.head_op));
+                    println!("  verified:  {}", ws.verified);
+                    println!("Operation Log ({} entries):", history.len());
+                    for (op_hash, op) in history {
+                        let desc = match op.kind {
+                            OperationKind::WorkspaceCreated { .. } => "WorkspaceCreated".to_string(),
+                            OperationKind::SnapshotRecorded { message, .. } => {
+                                format!("SnapshotRecorded ({message})")
+                            }
+                        };
+                        println!("  {}  {}", short_hash(&op_hash), desc);
+                    }
+                }
+                WsCommands::Snapshot {
+                    workspace_id,
+                    message,
+                } => {
+                    let ws = store.record_snapshot(root, &workspace_id, &message)?;
+                    println!(
+                        "Recorded snapshot for '{}' -> head_tree {} (op {})",
+                        ws.workspace_id,
+                        short_hash(&ws.head_tree),
+                        short_hash(&ws.head_op)
+                    );
+                }
+            }
         }
         Commands::Cas { action } => {
             let lt_dir = Path::new(".lt");

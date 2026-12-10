@@ -7,7 +7,7 @@
 **Status:** ready-for-agent
 
 ## Acceptance Criteria
-- [ ] `AgentWorkspace`, `Revision`, and `Operation` domain models defined in `lt-core`.
-- [ ] Append-only operation log persisted in `.lt/oplog/` (or embedded store) recording every workspace creation, snapshot, and promotion.
-- [ ] `lt ws create <agent-id>` creates an isolated workspace pinned to a base `TokenTree` root hash.
-- [ ] `lt ws list` and `lt ws status <agent-id>` report active concurrent workspaces without touching `.git/HEAD`.
+- [x] `AgentWorkspace`, `Revision`, and `Operation` domain models defined in `lt-core`.
+- [x] Append-only operation log persisted in `.lt/objects/` (CAS-chained `Operation`s) with atomic per-workspace head pointers (`.lt/workspaces/<id>.json`).
+- [x] `lt ws create <agent-id>` creates an isolated workspace pinned to a base `TokenTree` root hash.
+- [x] `lt ws list`, `lt ws snapshot`, and `lt ws status <workspace-id>` report active concurrent workspaces without touching `.git/HEAD`.

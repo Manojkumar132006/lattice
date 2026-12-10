@@ -50,9 +50,11 @@ lattice/
 # Initialize Lattice co-located with an existing Git repository
 lt init
 
-# Store & verify objects in the content-addressed store
-lt cas put src/main.rs
-lt cas get <sha256>
+# Create and manage isolated multi-agent workspaces
+lt ws create agent-1
+lt ws snapshot agent-1 -m "implement auth"
+lt ws status agent-1
+lt ws list
 
 # Extract a high-density symbol skeleton for an agent
 lt skeleton src/main.rs

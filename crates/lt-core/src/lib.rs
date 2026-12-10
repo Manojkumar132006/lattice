@@ -78,6 +78,37 @@ pub enum TokenNode {
     },
 }
 
+/// A point-in-time snapshot pairing a TokenTree root with its Operation Log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub tree_hash: ObjectHash,
+    pub op_hash: ObjectHash,
+}
+
+/// The specific state transition recorded in an `Operation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationKind {
+    WorkspaceCreated {
+        workspace_id: String,
+        agent_id: String,
+        base_tree: ObjectHash,
+    },
+    SnapshotRecorded {
+        workspace_id: String,
+        tree_hash: ObjectHash,
+        message: String,
+    },
+}
+
+/// An immutable, content-addressed entry in the append-only Operation Log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operation {
+    pub prev_op: Option<ObjectHash>,
+    pub timestamp_secs: u64,
+    pub actor: String,
+    pub kind: OperationKind,
+}
+
 /// An isolated working copy assigned to a single coding agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWorkspace {
@@ -85,6 +116,7 @@ pub struct AgentWorkspace {
     pub agent_id: String,
     pub base_tree: ObjectHash,
     pub head_tree: ObjectHash,
+    pub head_op: ObjectHash,
     pub verified: bool,
 }
 
