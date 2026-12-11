@@ -1,0 +1,10 @@
+{
+  "workspace_id": "dev",
+  "agent_id": "dev",
+  "git_branch": "main",
+  "base_tree": "1d3a96cd3a27ab7cd48334fa7a56cdbd20fb45daae9a7a5f21a0d91d77a7de27",
+  "head_tree": "1d3a96cd3a27ab7cd48334fa7a56cdbd20fb45daae9a7a5f21a0d91d77a7de27",
+  "head_op": "eeb310b1e3ddbcb5f83d8949b633e6c034f3e1a9ac04555e672b69434a4493ec",
+  "verified": false,
+  "conflicts": []
+}

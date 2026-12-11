@@ -64,6 +64,10 @@ lt watch claude
 
 # 5. Start the local Model Context Protocol (MCP) server
 lt mcp
+
+# 6. Measure exact o200k_base BPE token savings & Stat Cache latency
+lt bench
+lt metrics
 ```
 
 ---
@@ -84,6 +88,28 @@ Lattice parses source code via declarative Tree-sitter queries (`queries/<lang>/
 | **C++** | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh` | `Function`, `Method`, `Class`, `Struct`, `Enum` |
 | **C#** | `.cs` | `Method`, `Class`, `Interface`, `Struct`, `Enum` |
 | **Ruby** | `.rb` | `Method`, `Class` |
+
+---
+
+## 📊 Live Verified Benchmarks (Dogfooding Lattice)
+
+Lattice tracks its own repository with `.lt/` and measures real LLM BPE token savings (`tiktoken o200k_base`) on every push to `main` via [`.github/workflows/metrics.yml`](.github/workflows/metrics.yml) (see [docs/benchmarks/README.md](docs/benchmarks/README.md) for methodology):
+
+<!-- LATTICE_METRICS_START -->
+Measured with `tiktoken o200k_base` across **26 files** (**158 symbols**):
+
+| Crate / Group | Files | Symbols | Raw Tokens | Skeleton Tokens | Token Cut | Parse Time |
+|---|---:|---:|---:|---:|---:|---:|
+| `lt-ast` | 7 | 34 | 11521 | 1930 | **-83.2%** | 119.30 ms |
+| `lt-cli` | 7 | 22 | 11072 | 1519 | **-86.3%** | 115.17 ms |
+| `lt-core` | 1 | 23 | 1618 | 1555 | **-3.9%** | 15.86 ms |
+| `lt-git` | 1 | 3 | 154 | 83 | **-46.1%** | 9.66 ms |
+| `lt-mcp` | 3 | 19 | 5121 | 816 | **-84.1%** | 53.98 ms |
+| `lt-store` | 7 | 57 | 11850 | 3015 | **-74.6%** | 122.39 ms |
+| **Total** | **26** | **158** | **41336** | **8918** | **-78.4%** | **436.36 ms** |
+
+**Stat Cache Snapshot:** cold `22.90 ms` → warm `6.98 ms` (**3.3x faster**)
+<!-- LATTICE_METRICS_END -->
 
 ---
 

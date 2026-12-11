@@ -1,0 +1,67 @@
+name: Live Lattice Metrics
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - ".github/workflows/metrics.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    if: github.actor != 'github-actions[bot]'
+    name: Measure & Showcase Token Savings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Initialize local .lt workspace for Stat Cache benchmark
+        run: |
+          if [ ! -d ".lt" ]; then
+            cargo run --quiet -p lt-cli -- init
+          fi
+          cargo run --quiet -p lt-cli -- ws create ci-bench || true
+
+      - name: Run lt bench and update README.md & docs/benchmarks/README.md
+        run: |
+          METRICS_MD=$(cargo run --quiet -p lt-cli -- bench)
+          export METRICS_MD
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          metrics = os.environ["METRICS_MD"].strip()
+          block = f"<!-- LATTICE_METRICS_START -->\n{metrics}\n<!-- LATTICE_METRICS_END -->"
+
+          for path_str in ["README.md", "docs/benchmarks/README.md"]:
+              p = pathlib.Path(path_str)
+              if not p.exists():
+                  continue
+              text = p.read_text()
+              pattern = re.compile(
+                  r"<!-- LATTICE_METRICS_START -->.*?<!-- LATTICE_METRICS_END -->",
+                  re.DOTALL,
+              )
+              if pattern.search(text):
+                  updated = pattern.sub(block, text)
+                  p.write_text(updated)
+          PY
+
+      - name: Commit updated metrics if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md docs/benchmarks/README.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(metrics): update live Lattice benchmark table [skip ci]"
+            git push
+          fi

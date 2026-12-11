@@ -16,6 +16,7 @@ Thumbs.db
 .env.local
 .scratch/
 .lt/stat_cache.json
+.lt/metrics.jsonl
 .lt/workspaces/*.lock
 .lt/sandboxes/
 # Local video scripts

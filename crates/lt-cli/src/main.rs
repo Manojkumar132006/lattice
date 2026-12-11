@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+mod bench;
 use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
 use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
@@ -78,6 +79,14 @@ enum Commands {
     },
     /// Start the Model Context Protocol (MCP) server for AI agents
     Mcp,
+    /// Benchmark real o200k_base BPE token savings and Stat Cache latency on this repository
+    Bench {
+        /// Output machine-readable JSON instead of a Markdown table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize recorded MCP token-savings telemetry from .lt/metrics.jsonl
+    Metrics,
 }
 
 #[derive(Subcommand)]
@@ -537,6 +546,14 @@ async fn main() -> anyhow::Result<()> {
         Commands::Mcp => {
             let server = McpServer::new();
             server.run_stdio().await?;
+        }
+        Commands::Bench { json } => {
+            let root = std::fs::canonicalize(".")?;
+            bench::run_bench(&root, json)?;
+        }
+        Commands::Metrics => {
+            let root = std::fs::canonicalize(".")?;
+            bench::run_metrics(&root)?;
         }
     }
 
