@@ -103,6 +103,26 @@ pub enum OperationKind {
         tree_hash: ObjectHash,
         message: String,
     },
+    WorkspaceRebased {
+        workspace_id: String,
+        onto_workspace: String,
+        new_base_tree: ObjectHash,
+        new_head_tree: ObjectHash,
+        conflicts_count: usize,
+    },
+    OperationRestored {
+        workspace_id: String,
+        restored_op: ObjectHash,
+        restored_base_tree: ObjectHash,
+        restored_head_tree: ObjectHash,
+    },
+    WorkspacesMerged {
+        workspace_id: String,
+        source_workspace: String,
+        common_base_tree: ObjectHash,
+        new_head_tree: ObjectHash,
+        conflicts_count: usize,
+    },
 }
 
 /// An immutable, content-addressed entry in the append-only Operation Log.
@@ -119,10 +139,14 @@ pub struct Operation {
 pub struct AgentWorkspace {
     pub workspace_id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub base_tree: ObjectHash,
     pub head_tree: ObjectHash,
     pub head_op: ObjectHash,
     pub verified: bool,
+    #[serde(default)]
+    pub conflicts: Vec<SemanticConflict>,
 }
 
 /// Automated semantic version impact computed from public API contract diffs.

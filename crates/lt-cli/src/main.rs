@@ -54,6 +54,16 @@ enum Commands {
         ours: PathBuf,
         theirs: PathBuf,
     },
+    /// Semantically rebase a workspace onto another workspace's head_tree
+    Rebase {
+        workspace_id: String,
+        #[arg(long)]
+        onto: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Revert a workspace to its previous Operation in the Operation Log
+    Undo { workspace_id: String },
     /// Extract a high-density token skeleton for a file
     Skeleton {
         file: PathBuf,
@@ -87,6 +97,13 @@ enum WsCommands {
         workspace_id: String,
         #[arg(short, long, default_value = "snapshot")]
         message: String,
+    },
+    /// Semantically merge source workspace into target workspace across branches
+    Merge {
+        target_ws: String,
+        source_ws: String,
+        #[arg(long)]
+        base_tree: Option<String>,
     },
 }
 
@@ -129,6 +146,14 @@ async fn main() -> anyhow::Result<()> {
             WorkspaceStore::open(&lt_dir)?;
 
             let is_git = GitBridge::is_git_repo(&path);
+            if is_git {
+                let exclude = path.join(".git/info/exclude");
+                if let Ok(existing) = std::fs::read_to_string(&exclude) {
+                    if !existing.lines().any(|l| l.trim() == ".lt/" || l.trim() == ".lt") {
+                        let _ = std::fs::write(&exclude, format!("{existing}\n.lt/\n"));
+                    }
+                }
+            }
             let mode = if is_git {
                 "Co-located with existing Git repository"
             } else {
@@ -190,6 +215,23 @@ async fn main() -> anyhow::Result<()> {
                             OperationKind::SnapshotRecorded { message, .. } => {
                                 format!("SnapshotRecorded ({message})")
                             }
+                            OperationKind::WorkspaceRebased {
+                                onto_workspace,
+                                conflicts_count,
+                                ..
+                            } => format!(
+                                "WorkspaceRebased (onto {onto_workspace}, conflicts: {conflicts_count})"
+                            ),
+                            OperationKind::OperationRestored { restored_op, .. } => {
+                                format!("OperationRestored (to {})", short_hash(&restored_op))
+                            }
+                            OperationKind::WorkspacesMerged {
+                                source_workspace,
+                                conflicts_count,
+                                ..
+                            } => format!(
+                                "WorkspacesMerged (from {source_workspace}, conflicts: {conflicts_count})"
+                            ),
                         };
                         println!("  {}  {}", short_hash(&op_hash), desc);
                     }
@@ -204,6 +246,21 @@ async fn main() -> anyhow::Result<()> {
                         ws.workspace_id,
                         short_hash(&ws.head_tree),
                         short_hash(&ws.head_op)
+                    );
+                }
+                WsCommands::Merge {
+                    target_ws,
+                    source_ws,
+                    base_tree,
+                } => {
+                    let custom = base_tree.map(ObjectHash);
+                    let ws = store.merge_workspaces(&target_ws, &source_ws, custom)?;
+                    println!(
+                        "Merged '{}' into '{}' -> head_tree {} ({} conflict(s))",
+                        source_ws,
+                        ws.workspace_id,
+                        short_hash(&ws.head_tree),
+                        ws.conflicts.len()
                     );
                 }
             }
@@ -344,6 +401,48 @@ async fn main() -> anyhow::Result<()> {
                 );
                 std::process::exit(2);
             }
+        }
+        Commands::Rebase {
+            workspace_id,
+            onto,
+            force,
+        } => {
+            let lt_dir = Path::new(".lt");
+            if !lt_dir.exists() {
+                anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+            }
+            let store = WorkspaceStore::open(lt_dir)?;
+            let ws = store.rebase_workspace(&workspace_id, &onto, force)?;
+            println!(
+                "Rebased '{}' onto '{}' -> head_tree {} (op {})",
+                ws.workspace_id,
+                onto,
+                short_hash(&ws.head_tree),
+                short_hash(&ws.head_op)
+            );
+            if !ws.conflicts.is_empty() {
+                println!(
+                    "  Recorded {} first-class semantic conflict(s):",
+                    ws.conflicts.len()
+                );
+                for c in &ws.conflicts {
+                    println!("    - {}::{}", c.file_path, c.symbol_name);
+                }
+            }
+        }
+        Commands::Undo { workspace_id } => {
+            let lt_dir = Path::new(".lt");
+            if !lt_dir.exists() {
+                anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+            }
+            let store = WorkspaceStore::open(lt_dir)?;
+            let ws = store.undo_workspace(&workspace_id)?;
+            println!(
+                "Undid last operation on '{}' -> head_tree {} (op {})",
+                ws.workspace_id,
+                short_hash(&ws.head_tree),
+                short_hash(&ws.head_op)
+            );
         }
         Commands::Skeleton {
             file,

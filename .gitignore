@@ -15,6 +15,7 @@ Thumbs.db
 .env
 .env.local
 .scratch/
+.lt/
 
 # Local video scripts
 youtube/

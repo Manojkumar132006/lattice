@@ -29,7 +29,7 @@ struct StatCache {
 /// and CAS-chained `Operation` objects inside `ObjectStore`.
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
-    cas: ObjectStore,
+    pub(crate) cas: ObjectStore,
     lt_root: PathBuf,
     workspaces_dir: PathBuf,
 }
@@ -73,7 +73,7 @@ impl WorkspaceStore {
         Ok(self.workspaces_dir.join(format!("{workspace_id}.lock")))
     }
 
-    fn lock_workspace(&self, workspace_id: &str) -> Result<fs::File, StoreError> {
+    pub(crate) fn lock_workspace(&self, workspace_id: &str) -> Result<fs::File, StoreError> {
         let lock_path = self.workspace_lock_path(workspace_id)?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -107,7 +107,7 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    fn write_workspace_atomic(&self, ws: &AgentWorkspace) -> Result<(), StoreError> {
+    pub(crate) fn write_workspace_atomic(&self, ws: &AgentWorkspace) -> Result<(), StoreError> {
         let dest = self.workspace_path(&ws.workspace_id)?;
         let bytes = serde_json::to_vec_pretty(ws)?;
         let mut temp = NamedTempFile::new_in(&self.workspaces_dir)?;
@@ -117,7 +117,7 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    fn now_secs() -> u64 {
+    pub(crate) fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -267,13 +267,19 @@ impl WorkspaceStore {
         };
         let head_op = self.cas.put_json(&op)?;
 
+        let git_branch = fs::read_to_string(repo_root.join(".git").join("HEAD"))
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("ref: refs/heads/").map(str::to_string));
+
         let ws = AgentWorkspace {
             workspace_id,
             agent_id: agent_id.to_string(),
+            git_branch,
             base_tree: base_tree.clone(),
             head_tree: base_tree,
             head_op,
             verified: false,
+            conflicts: Vec::new(),
         };
         self.write_workspace_atomic(&ws)?;
         Ok(ws)

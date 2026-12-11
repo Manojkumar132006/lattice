@@ -38,6 +38,15 @@ pub enum StoreError {
         actual: ObjectHash,
     },
 
+    #[error("target workspace '{0}' has unresolved semantic conflicts (pass --force to override)")]
+    TargetHasConflicts(String),
+
+    #[error("workspace '{0}' has no previous operation to undo")]
+    NothingToUndo(String),
+
+    #[error("AST error: {0}")]
+    Ast(#[from] lt_ast::AstError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

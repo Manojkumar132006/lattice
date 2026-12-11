@@ -7,7 +7,7 @@
 **Status:** ready-for-agent
 
 ## Acceptance Criteria
-- [ ] `SemanticConflict` first-class domain model in `lt-core` (capturing `symbol_id`, `base_hash`, `ours_hash`, `theirs_hash`).
-- [ ] `lt rebase <workspace-id> --onto <target>` replays changes via 3-way AST `SemanticMerge`, auto-rebasing disjoint symbols and formatting churn while recording any same-symbol collisions as `SemanticConflict`s without aborting.
-- [ ] `lt undo <workspace-id>` reverts the workspace pointer (`head_op`, `head_tree`) to `prev_op` cleanly via an `OperationRestored` operation.
+- [x] `SemanticConflict` first-class domain model in `lt-core` (capturing `symbol_id`/`symbol_name`, `base_hash`, `ours_hash`, `theirs_hash`) stored on `AgentWorkspace`.
+- [x] `lt rebase <workspace-id> --onto <target>` replays changes via 3-way AST `semantic_merge_file`, auto-rebasing disjoint symbols and formatting churn while recording any same-symbol collisions as `SemanticConflict`s without aborting (and rejecting conflicted targets unless `--force`).
+- [x] `lt undo <workspace-id>` reverts the workspace pointer (`base_tree`, `head_tree`) to `prev_op` cleanly via an append-only `OperationRestored` operation.
 - [ ] Unresolved `SemanticConflict`s block workspace promotion (`PromotionGate` in Ticket #05).
