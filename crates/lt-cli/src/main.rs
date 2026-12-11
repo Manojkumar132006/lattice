@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use lt_ast::AstEngine;
+use lt_ast::{detect_language, AstEngine};
 use lt_core::{Language, ObjectHash, OperationKind};
 use lt_git::GitBridge;
 use lt_mcp::McpServer;
@@ -40,7 +40,11 @@ enum Commands {
     /// View token-level semantic diffs
     Diff,
     /// Extract a high-density token skeleton for a file
-    Skeleton { file: PathBuf },
+    Skeleton {
+        file: PathBuf,
+        #[arg(long)]
+        exported_only: bool,
+    },
     /// Watch a workspace and automatically record incremental snapshots on change
     Watch {
         workspace_id: String,
@@ -205,23 +209,43 @@ async fn main() -> anyhow::Result<()> {
         Commands::Diff => {
             println!("Lattice Semantic Diff: No uncommitted AST logic mutations");
         }
-        Commands::Skeleton { file } => {
+        Commands::Skeleton {
+            file,
+            exported_only,
+        } => {
             if !file.exists() {
                 eprintln!("Error: File not found: {}", file.display());
                 std::process::exit(1);
             }
 
+            let path_str = file.to_str().unwrap_or("");
+            let lang = detect_language(path_str).unwrap_or(Language::Rust);
             let content = std::fs::read_to_string(&file)?;
             let engine = AstEngine::new();
-            let skeleton = engine.extract_skeleton(
-                file.to_str().unwrap_or(""),
+            let skeleton = engine.extract_skeleton_with_options(
+                path_str,
                 &content,
-                Language::Rust,
-            );
+                lang,
+                exported_only,
+            )?;
+
+            let raw_bytes = content.len();
+            let skel_bytes = skeleton.skeleton_code.len();
+            let pct = if raw_bytes > 0 {
+                100.0 * (raw_bytes.saturating_sub(skel_bytes)) as f64 / raw_bytes as f64
+            } else {
+                0.0
+            };
 
             println!("--- High-Density Skeleton ({}) ---", file.display());
             println!("{}", skeleton.skeleton_code);
-            println!("--- Extracted {} symbols ---", skeleton.symbols.len());
+            println!(
+                "--- {} symbols | {} -> {} bytes ({:.1}% reduction) ---",
+                skeleton.symbols.len(),
+                raw_bytes,
+                skel_bytes,
+                pct
+            );
         }
         Commands::Watch {
             workspace_id,

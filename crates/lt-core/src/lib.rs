@@ -10,6 +10,11 @@ pub enum Language {
     JavaScript,
     Python,
     Go,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+    Ruby,
 }
 
 /// The kind of semantic symbol extracted from an AST.
@@ -139,6 +144,8 @@ pub struct Symbol {
     pub start_byte: usize,
     pub end_byte: usize,
     pub signature: String,
+    pub sig_hash: AstLogicHash,
+    pub body_hash: AstLogicHash,
     pub logic_hash: AstLogicHash,
     pub is_exported: bool,
 }

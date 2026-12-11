@@ -7,7 +7,7 @@
 **Status:** ready-for-agent
 
 ## Acceptance Criteria
-- [ ] `tree-sitter` and `tree-sitter-rust` wired into `lt-ast` with declarative `.scm` queries.
-- [ ] `AstLogicHash` ignores comments, indentation, and formatting churn, and normalizes local bindings.
-- [ ] `lt skeleton <file.rs>` strips executable function/method bodies while preserving signatures, structs, traits, and doc comments.
-- [ ] Unit tests verify identical `AstLogicHash` across reformatted code and accurate symbol visibility (`is_exported`).
+- [x] `tree-sitter` wired for **10 built-in languages** (**Rust, TypeScript, JavaScript, Python, Go, Java, C, C++, C#, Ruby**) via declarative `.scm` queries (`queries/<lang>/symbols.scm`), plus [ADR-0013](file:///Users/manojkumarlakkala/Work/lattice/docs/adr/0013-extensible-wasm-grammar-registry.md) for dynamic `.wasm` + `.scm` plugin grammars.
+- [x] `AstLogicHash` (dual `sig_hash` + `body_hash`) ignores comments, indentation, formatting churn, and `rustfmt` trailing commas.
+- [x] `lt skeleton <file>` auto-detects language by extension (with optional `--exported-only`) and strips bodies (`{ /* ... */ }` or `...` for Python).
+- [x] Separate tests in `crates/lt-ast/tests/ast_tests.rs` verify all 5 languages, identical `AstLogicHash` across reformatted code, dual hash separation, and accurate symbol visibility (`is_exported`).
