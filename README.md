@@ -28,12 +28,26 @@ Git tracks raw text lines for humans. Coding agents think in **symbols, syntax t
 
 ## Installation
 
-Build `lt` from source (requires Rust 1.80+):
+### Homebrew (macOS / Linux)
+
+```bash
+brew install Manojkumar132006/lattice/lattice
+```
+
+### From Source (Cargo)
+
+Requires Rust 1.80+:
 
 ```bash
 git clone https://github.com/Manojkumar132006/lattice.git
 cd lattice
 cargo install --path crates/lt-cli
+```
+
+Verify the `lt` binary is on your `PATH`:
+
+```bash
+lt --version
 ```
 
 ---
@@ -112,9 +126,10 @@ Add `.mcp.json` at your repository root (already included in this repo):
 }
 ```
 
-Inspect real `o200k_base` token savings from your MCP sessions at any time:
+Inspect real `o200k_base` token savings from your MCP sessions or launch the interactive TUI (`lt ui`) at any time:
 
 ```bash
+lt ui
 lt metrics
 lt bench
 ```

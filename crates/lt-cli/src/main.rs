@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-mod bench;
+use lt_cli::{bench, tui};
 use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
 use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
@@ -94,6 +94,9 @@ enum Commands {
         #[arg(long, default_value = "cargo test --workspace")]
         cmd: String,
     },
+    /// Launch the interactive terminal UI (Workspaces, Skeletons, Semantic Diff, Benchmarks)
+    #[command(alias = "tui")]
+    Ui,
 }
 
 #[derive(Subcommand)]
@@ -609,6 +612,10 @@ async fn main() -> anyhow::Result<()> {
                     short_hash(&gate.attestation_hash)
                 );
             }
+        }
+        Commands::Ui => {
+            let root = std::fs::canonicalize(".")?;
+            tui::run_tui(&root)?;
         }
     }
 
