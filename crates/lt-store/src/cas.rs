@@ -44,6 +44,9 @@ pub enum StoreError {
     #[error("workspace '{0}' has no previous operation to undo")]
     NothingToUndo(String),
 
+    #[error("workspace '{0}' is unverified and cannot be promoted to a protected branch (run `lt verify {0}` first)")]
+    UnverifiedWorkspace(String),
+
     #[error("AST error: {0}")]
     Ast(#[from] lt_ast::AstError),
 

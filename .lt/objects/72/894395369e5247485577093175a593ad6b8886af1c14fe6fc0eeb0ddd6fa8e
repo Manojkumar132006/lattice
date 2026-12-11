@@ -1,0 +1,518 @@
+use crate::cas::{ObjectStore, StoreError};
+use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
+
+const IGNORED_DIRS: &[&str] = &[".git", ".lt", "target", "node_modules"];
+const MAX_CAS_RETRIES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StatEntry {
+    size: u64,
+    mtime_ns: i128,
+    inode: u64,
+    hash: ObjectHash,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StatCache {
+    entries: BTreeMap<String, StatEntry>,
+}
+
+/// Manages isolated `AgentWorkspace` pointer files under `.lt/workspaces/`,
+/// hierarchical directory `TokenNode::Tree` snapshots, stat-cache acceleration,
+/// and CAS-chained `Operation` objects inside `ObjectStore`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceStore {
+    pub(crate) cas: ObjectStore,
+    lt_root: PathBuf,
+    workspaces_dir: PathBuf,
+}
+
+impl WorkspaceStore {
+    /// Opens or initializes workspace storage inside `<lt_dir>/workspaces`.
+    pub fn open(lt_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let lt_root = lt_dir.as_ref().to_path_buf();
+        let cas = ObjectStore::open(&lt_root)?;
+        let workspaces_dir = lt_root.join("workspaces");
+        fs::create_dir_all(&workspaces_dir)?;
+        Ok(Self {
+            cas,
+            lt_root,
+            workspaces_dir,
+        })
+    }
+
+    pub fn cas(&self) -> &ObjectStore {
+        &self.cas
+    }
+
+    pub fn lt_root(&self) -> &Path {
+        &self.lt_root
+    }
+
+    fn validate_id(id: &str) -> Result<(), StoreError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+        {
+            return Err(StoreError::InvalidWorkspaceId(id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn workspace_path(&self, workspace_id: &str) -> Result<PathBuf, StoreError> {
+        Self::validate_id(workspace_id)?;
+        Ok(self.workspaces_dir.join(format!("{workspace_id}.json")))
+    }
+
+    fn workspace_lock_path(&self, workspace_id: &str) -> Result<PathBuf, StoreError> {
+        Self::validate_id(workspace_id)?;
+        Ok(self.workspaces_dir.join(format!("{workspace_id}.lock")))
+    }
+
+    pub(crate) fn lock_workspace(&self, workspace_id: &str) -> Result<fs::File, StoreError> {
+        let lock_path = self.workspace_lock_path(workspace_id)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn stat_cache_path(&self) -> PathBuf {
+        self.lt_root.join("stat_cache.json")
+    }
+
+    fn load_stat_cache(&self) -> StatCache {
+        let path = self.stat_cache_path();
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_stat_cache(&self, cache: &StatCache) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(cache)?;
+        let mut temp = NamedTempFile::new_in(&self.lt_root)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.stat_cache_path())
+            .map_err(|e| StoreError::Io(e.error))?;
+        Ok(())
+    }
+
+    pub(crate) fn write_workspace_atomic(&self, ws: &AgentWorkspace) -> Result<(), StoreError> {
+        let dest = self.workspace_path(&ws.workspace_id)?;
+        let bytes = serde_json::to_vec_pretty(ws)?;
+        let mut temp = NamedTempFile::new_in(&self.workspaces_dir)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&dest).map_err(|e| StoreError::Io(e.error))?;
+        Ok(())
+    }
+
+    pub(crate) fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn file_stat_key(meta: &fs::Metadata) -> (u64, i128, u64) {
+        let size = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+
+        (size, mtime_ns, inode)
+    }
+
+    /// Recursively snapshots `repo_root` into a **hierarchical** Merkle tree
+    /// (one `TokenNode::Tree` per directory), using the local Stat Cache to
+    /// skip reading and re-hashing unchanged files.
+    pub fn snapshot_directory(&self, repo_root: &Path) -> Result<ObjectHash, StoreError> {
+        let prev_cache = self.load_stat_cache();
+        let mut next_cache = StatCache::default();
+        let root_hash = self.build_dir_tree(repo_root, repo_root, &prev_cache, &mut next_cache)?;
+        self.save_stat_cache(&next_cache)?;
+        Ok(root_hash)
+    }
+
+    fn build_dir_tree(
+        &self,
+        root: &Path,
+        current: &Path,
+        prev_cache: &StatCache,
+        next_cache: &mut StatCache,
+    ) -> Result<ObjectHash, StoreError> {
+        let mut entries = BTreeMap::new();
+
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy().to_string();
+            let file_type = entry.file_type()?;
+
+            if file_type.is_dir() {
+                if IGNORED_DIRS.contains(&name_str.as_str()) {
+                    continue;
+                }
+                let child_tree_hash =
+                    self.build_dir_tree(root, &path, prev_cache, next_cache)?;
+                entries.insert(name_str, child_tree_hash);
+            } else if file_type.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+
+                let meta = entry.metadata()?;
+                let (size, mtime_ns, inode) = Self::file_stat_key(&meta);
+
+                let blob_hash = match prev_cache.entries.get(&rel) {
+                    Some(cached)
+                        if cached.size == size
+                            && cached.mtime_ns == mtime_ns
+                            && cached.inode == inode =>
+                    {
+                        cached.hash.clone()
+                    }
+                    _ => {
+                        let bytes = fs::read(&path)?;
+                        self.cas.put(&bytes)?
+                    }
+                };
+
+                next_cache.entries.insert(
+                    rel,
+                    StatEntry {
+                        size,
+                        mtime_ns,
+                        inode,
+                        hash: blob_hash.clone(),
+                    },
+                );
+                entries.insert(name_str, blob_hash);
+            }
+        }
+
+        let tree = TokenNode::Tree { entries };
+        self.cas.put_json(&tree)
+    }
+
+    /// Creates a new isolated `AgentWorkspace` pinned to a snapshot of `repo_root`.
+    /// If `custom_name` is `None`, defaults to `agent_id` or auto-suffixes (`<agent_id>-2`, ...).
+    pub fn create_workspace(
+        &self,
+        repo_root: &Path,
+        agent_id: &str,
+        custom_name: Option<&str>,
+    ) -> Result<AgentWorkspace, StoreError> {
+        Self::validate_id(agent_id)?;
+
+        let workspace_id = match custom_name {
+            Some(name) => {
+                let path = self.workspace_path(name)?;
+                if path.exists() {
+                    return Err(StoreError::WorkspaceAlreadyExists(name.to_string()));
+                }
+                name.to_string()
+            }
+            None => {
+                let base_path = self.workspace_path(agent_id)?;
+                if !base_path.exists() {
+                    agent_id.to_string()
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{agent_id}-{n}");
+                        if !self.workspace_path(&candidate)?.exists() {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        };
+
+        let base_tree = self.snapshot_directory(repo_root)?;
+        let op = Operation {
+            prev_op: None,
+            timestamp_secs: Self::now_secs(),
+            actor: agent_id.to_string(),
+            kind: OperationKind::WorkspaceCreated {
+                workspace_id: workspace_id.clone(),
+                agent_id: agent_id.to_string(),
+                base_tree: base_tree.clone(),
+            },
+        };
+        let head_op = self.cas.put_json(&op)?;
+
+        let git_branch = fs::read_to_string(repo_root.join(".git").join("HEAD"))
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("ref: refs/heads/").map(str::to_string));
+
+        let ws = AgentWorkspace {
+            workspace_id,
+            agent_id: agent_id.to_string(),
+            git_branch,
+            base_tree: base_tree.clone(),
+            head_tree: base_tree,
+            head_op,
+            verified: false,
+            last_gate: None,
+            conflicts: Vec::new(),
+        };
+        self.write_workspace_atomic(&ws)?;
+        Ok(ws)
+    }
+
+    /// Optimistic CAS snapshot: only commits if `workspace.head_op == expected_head_op`,
+    /// preventing silent lost updates under concurrent writers.
+    pub fn record_snapshot_if_match(
+        &self,
+        repo_root: &Path,
+        workspace_id: &str,
+        expected_head_op: &ObjectHash,
+        message: &str,
+    ) -> Result<AgentWorkspace, StoreError> {
+        let mut ws = self.get_workspace(workspace_id)?;
+        if &ws.head_op != expected_head_op {
+            return Err(StoreError::ConcurrentModification {
+                workspace_id: workspace_id.to_string(),
+                expected: expected_head_op.clone(),
+                actual: ws.head_op,
+            });
+        }
+
+        let tree_hash = self.snapshot_directory(repo_root)?;
+        let op = Operation {
+            prev_op: Some(ws.head_op.clone()),
+            timestamp_secs: Self::now_secs(),
+            actor: ws.agent_id.clone(),
+            kind: OperationKind::SnapshotRecorded {
+                workspace_id: ws.workspace_id.clone(),
+                tree_hash: tree_hash.clone(),
+                message: message.to_string(),
+            },
+        };
+        let new_op = self.cas.put_json(&op)?;
+
+        // Acquire the per-workspace advisory lock for the atomic check-and-swap so
+        // concurrent threads/processes cannot suffer a TOCTOU lost update.
+        let _guard = self.lock_workspace(workspace_id)?;
+        let latest = self.get_workspace(workspace_id)?;
+        if &latest.head_op != expected_head_op {
+            return Err(StoreError::ConcurrentModification {
+                workspace_id: workspace_id.to_string(),
+                expected: expected_head_op.clone(),
+                actual: latest.head_op,
+            });
+        }
+
+        ws.head_tree = tree_hash;
+        ws.head_op = new_op;
+        ws.verified = false;
+        self.write_workspace_atomic(&ws)?;
+        Ok(ws)
+    }
+
+    /// Snapshots `repo_root` and appends a `SnapshotRecorded` operation to `workspace_id`,
+    /// retrying cleanly if another writer raced on `head_op`.
+    pub fn record_snapshot(
+        &self,
+        repo_root: &Path,
+        workspace_id: &str,
+        message: &str,
+    ) -> Result<AgentWorkspace, StoreError> {
+        for attempt in 0..MAX_CAS_RETRIES {
+            let current = self.get_workspace(workspace_id)?;
+            match self.record_snapshot_if_match(
+                repo_root,
+                workspace_id,
+                &current.head_op,
+                message,
+            ) {
+                Ok(ws) => return Ok(ws),
+                Err(StoreError::ConcurrentModification { .. })
+                    if attempt + 1 < MAX_CAS_RETRIES =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("retry loop always returns or errors")
+    }
+
+    /// Loads a single `AgentWorkspace` by ID.
+    pub fn get_workspace(&self, workspace_id: &str) -> Result<AgentWorkspace, StoreError> {
+        let path = self.workspace_path(workspace_id)?;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::WorkspaceNotFound(workspace_id.to_string()));
+            }
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Lists all active workspaces sorted by `workspace_id`.
+    pub fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, StoreError> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(&self.workspaces_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let bytes = fs::read(&path)?;
+                let ws: AgentWorkspace = serde_json::from_slice(&bytes)?;
+                result.push(ws);
+            }
+        }
+        result.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
+        Ok(result)
+    }
+
+    /// Flattens a hierarchical `TokenNode::Tree` into `(relative_path -> blob_hash)`
+    /// for comparing two workspace snapshots (`base_tree` vs `head_tree`).
+    pub fn flatten_tree_files(
+        &self,
+        tree_hash: &ObjectHash,
+    ) -> Result<BTreeMap<String, ObjectHash>, StoreError> {
+        let mut out = BTreeMap::new();
+        self.collect_tree_blobs(tree_hash, "", &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_tree_blobs(
+        &self,
+        hash: &ObjectHash,
+        prefix: &str,
+        out: &mut BTreeMap<String, ObjectHash>,
+    ) -> Result<(), StoreError> {
+        let node: TokenNode = self.cas.get_json(hash)?;
+        if let TokenNode::Tree { entries } = node {
+            for (name, child_hash) in entries {
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                // Try reading as a nested Tree; if it's raw blob bytes, record it as a file.
+                match self.cas.get_json::<TokenNode>(&child_hash) {
+                    Ok(TokenNode::Tree { .. }) => {
+                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                    }
+                    _ => {
+                        out.insert(rel, child_hash);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a `PromotionGate` verification result in the Operation Log and
+    /// updates `workspace.verified` + `workspace.last_gate` if the gate matches `head_tree`.
+    pub fn record_verification(
+        &self,
+        workspace_id: &str,
+        gate: PromotionGate,
+    ) -> Result<AgentWorkspace, StoreError> {
+        let _guard = self.lock_workspace(workspace_id)?;
+        let mut ws = self.get_workspace(workspace_id)?;
+        let op = Operation {
+            prev_op: Some(ws.head_op.clone()),
+            timestamp_secs: Self::now_secs(),
+            actor: ws.agent_id.clone(),
+            kind: OperationKind::VerificationRecorded {
+                workspace_id: ws.workspace_id.clone(),
+                gate: gate.clone(),
+            },
+        };
+        let new_op = self.cas.put_json(&op)?;
+        ws.head_op = new_op;
+        ws.verified = gate.passed && gate.tree_hash == ws.head_tree;
+        ws.last_gate = Some(gate);
+        self.write_workspace_atomic(&ws)?;
+        Ok(ws)
+    }
+
+    /// Promotes `source_ws_id` into `target_ws_id`.
+    /// If `target_ws_id` is a protected workspace or pinned to a protected branch
+    /// (`main`, `master`, `production`, or listed in `protected_branches`),
+    /// promotion is blocked unless `source_ws` has a passing `PromotionGate` for its `head_tree`.
+    pub fn promote_workspace(
+        &self,
+        source_ws_id: &str,
+        target_ws_id: &str,
+        protected_branches: &[&str],
+    ) -> Result<AgentWorkspace, StoreError> {
+        let source = self.get_workspace(source_ws_id)?;
+        let target = self.get_workspace(target_ws_id)?;
+
+        let is_protected = protected_branches.iter().any(|b| {
+            *b == target.workspace_id || target.git_branch.as_deref() == Some(*b)
+        }) || matches!(
+            target.workspace_id.as_str(),
+            "main" | "master" | "production"
+        ) || matches!(
+            target.git_branch.as_deref(),
+            Some("main" | "master" | "production")
+        );
+
+        if is_protected {
+            let gate_valid = source.verified
+                && source
+                    .last_gate
+                    .as_ref()
+                    .is_some_and(|g| g.passed && g.tree_hash == source.head_tree);
+            if !gate_valid {
+                return Err(StoreError::UnverifiedWorkspace(source_ws_id.to_string()));
+            }
+        }
+
+        self.merge_workspaces(target_ws_id, source_ws_id, None)
+    }
+
+    /// Walks the CAS-chained `Operation` log from newest to oldest for `workspace_id`.
+    pub fn workspace_history(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(ObjectHash, Operation)>, StoreError> {
+        let ws = self.get_workspace(workspace_id)?;
+        let mut history = Vec::new();
+        let mut cursor = Some(ws.head_op);
+
+        while let Some(op_hash) = cursor {
+            let op: Operation = self.cas.get_json(&op_hash)?;
+            cursor = op.prev_op.clone();
+            history.push((op_hash, op));
+        }
+        Ok(history)
+    }
+}

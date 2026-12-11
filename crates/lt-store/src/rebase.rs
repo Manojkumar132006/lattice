@@ -187,6 +187,9 @@ impl WorkspaceStore {
                     a_trees.insert(common_base_tree);
                     a_trees.insert(new_head_tree);
                 }
+                OperationKind::VerificationRecorded { gate, .. } => {
+                    a_trees.insert(gate.tree_hash);
+                }
             }
         }
 
@@ -204,6 +207,7 @@ impl WorkspaceStore {
                 OperationKind::WorkspacesMerged {
                     common_base_tree, ..
                 } => Some(common_base_tree),
+                OperationKind::VerificationRecorded { gate, .. } => Some(gate.tree_hash),
             };
             if let Some(t) = candidate {
                 if a_trees.contains(&t) {
@@ -374,6 +378,9 @@ impl WorkspaceStore {
                     if head_tree.is_none() {
                         head_tree = Some(tree_hash);
                     }
+                    cursor = op.prev_op;
+                }
+                OperationKind::VerificationRecorded { .. } => {
                     cursor = op.prev_op;
                 }
             }

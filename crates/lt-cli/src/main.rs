@@ -4,6 +4,7 @@ use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine
 use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
 use lt_mcp::McpServer;
+use lt_sandbox::{verify_workspace, LocalCowBackend};
 use lt_store::{ObjectStore, WorkspaceStore};
 use notify::{RecursiveMode, Watcher};
 use std::collections::BTreeSet;
@@ -87,6 +88,12 @@ enum Commands {
     },
     /// Summarize recorded MCP token-savings telemetry from .lt/metrics.jsonl
     Metrics,
+    /// Verify an AgentWorkspace inside an isolated CoW sandbox and record a PromotionGate
+    Verify {
+        workspace_id: String,
+        #[arg(long, default_value = "cargo test --workspace")]
+        cmd: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -113,6 +120,12 @@ enum WsCommands {
         source_ws: String,
         #[arg(long)]
         base_tree: Option<String>,
+    },
+    /// Promote a verified workspace into a target workspace (blocks unverified promotions to protected branches)
+    Promote {
+        source_ws: String,
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -241,6 +254,11 @@ async fn main() -> anyhow::Result<()> {
                             } => format!(
                                 "WorkspacesMerged (from {source_workspace}, conflicts: {conflicts_count})"
                             ),
+                            OperationKind::VerificationRecorded { gate, .. } => format!(
+                                "VerificationRecorded ({}, attestation {})",
+                                if gate.passed { "PASSED" } else { "FAILED" },
+                                short_hash(&gate.attestation_hash)
+                            ),
                         };
                         println!("  {}  {}", short_hash(&op_hash), desc);
                     }
@@ -266,6 +284,16 @@ async fn main() -> anyhow::Result<()> {
                     let ws = store.merge_workspaces(&target_ws, &source_ws, custom)?;
                     println!(
                         "Merged '{}' into '{}' -> head_tree {} ({} conflict(s))",
+                        source_ws,
+                        ws.workspace_id,
+                        short_hash(&ws.head_tree),
+                        ws.conflicts.len()
+                    );
+                }
+                WsCommands::Promote { source_ws, to } => {
+                    let ws = store.promote_workspace(&source_ws, &to, &[])?;
+                    println!(
+                        "Promoted '{}' into '{}' -> head_tree {} ({} conflict(s))",
                         source_ws,
                         ws.workspace_id,
                         short_hash(&ws.head_tree),
@@ -554,6 +582,33 @@ async fn main() -> anyhow::Result<()> {
         Commands::Metrics => {
             let root = std::fs::canonicalize(".")?;
             bench::run_metrics(&root)?;
+        }
+        Commands::Verify { workspace_id, cmd } => {
+            let root = std::fs::canonicalize(".")?;
+            let lt_dir = root.join(".lt");
+            if !lt_dir.exists() {
+                anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+            }
+            let store = WorkspaceStore::open(&lt_dir)?;
+            let backend = LocalCowBackend::new();
+            let (gate, res) = verify_workspace(&store, &backend, &root, &workspace_id, &cmd)?;
+            if gate.passed {
+                println!(
+                    "PromotionGate PASSED for '{}' (tree {}, attestation {}, {} ms)",
+                    gate.workspace_id,
+                    short_hash(&gate.tree_hash),
+                    short_hash(&gate.attestation_hash),
+                    gate.duration_ms
+                );
+            } else {
+                eprint!("{}", res.stderr);
+                anyhow::bail!(
+                    "PromotionGate FAILED for '{}' (exit {}, attestation {})",
+                    gate.workspace_id,
+                    gate.exit_code,
+                    short_hash(&gate.attestation_hash)
+                );
+            }
         }
     }
 

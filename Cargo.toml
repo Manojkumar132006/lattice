@@ -6,6 +6,7 @@ members = [
     "crates/lt-store",
     "crates/lt-git",
     "crates/lt-mcp",
+    "crates/lt-sandbox",
     "crates/lt-cli",
 ]
 
@@ -22,6 +23,7 @@ lt-ast = { path = "crates/lt-ast" }
 lt-store = { path = "crates/lt-store" }
 lt-git = { path = "crates/lt-git" }
 lt-mcp = { path = "crates/lt-mcp" }
+lt-sandbox = { path = "crates/lt-sandbox" }
 
 thiserror = "2.0"
 anyhow = "1.0"

@@ -1,0 +1,1 @@
+{"prev_op":"0e5c807813b4da487b512d74f852592aa9c5e0367b4c6e08e565fd57e5335126","timestamp_secs":1797017580,"actor":"dev","kind":{"SnapshotRecorded":{"workspace_id":"dev","tree_hash":"610e3560954dc080fe16cc75236194cd397bab882a9e796578da7771d716e3ba","message":"implement lt-sandbox and promotion gates (issue #5)"}}}

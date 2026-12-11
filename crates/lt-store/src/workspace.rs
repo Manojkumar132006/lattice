@@ -1,5 +1,5 @@
 use crate::cas::{ObjectStore, StoreError};
-use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, TokenNode};
+use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -50,6 +50,10 @@ impl WorkspaceStore {
 
     pub fn cas(&self) -> &ObjectStore {
         &self.cas
+    }
+
+    pub fn lt_root(&self) -> &Path {
+        &self.lt_root
     }
 
     fn validate_id(id: &str) -> Result<(), StoreError> {
@@ -279,6 +283,7 @@ impl WorkspaceStore {
             head_tree: base_tree,
             head_op,
             verified: false,
+            last_gate: None,
             conflicts: Vec::new(),
         };
         self.write_workspace_atomic(&ws)?;
@@ -429,6 +434,69 @@ impl WorkspaceStore {
             }
         }
         Ok(())
+    }
+
+    /// Records a `PromotionGate` verification result in the Operation Log and
+    /// updates `workspace.verified` + `workspace.last_gate` if the gate matches `head_tree`.
+    pub fn record_verification(
+        &self,
+        workspace_id: &str,
+        gate: PromotionGate,
+    ) -> Result<AgentWorkspace, StoreError> {
+        let _guard = self.lock_workspace(workspace_id)?;
+        let mut ws = self.get_workspace(workspace_id)?;
+        let op = Operation {
+            prev_op: Some(ws.head_op.clone()),
+            timestamp_secs: Self::now_secs(),
+            actor: ws.agent_id.clone(),
+            kind: OperationKind::VerificationRecorded {
+                workspace_id: ws.workspace_id.clone(),
+                gate: gate.clone(),
+            },
+        };
+        let new_op = self.cas.put_json(&op)?;
+        ws.head_op = new_op;
+        ws.verified = gate.passed && gate.tree_hash == ws.head_tree;
+        ws.last_gate = Some(gate);
+        self.write_workspace_atomic(&ws)?;
+        Ok(ws)
+    }
+
+    /// Promotes `source_ws_id` into `target_ws_id`.
+    /// If `target_ws_id` is a protected workspace or pinned to a protected branch
+    /// (`main`, `master`, `production`, or listed in `protected_branches`),
+    /// promotion is blocked unless `source_ws` has a passing `PromotionGate` for its `head_tree`.
+    pub fn promote_workspace(
+        &self,
+        source_ws_id: &str,
+        target_ws_id: &str,
+        protected_branches: &[&str],
+    ) -> Result<AgentWorkspace, StoreError> {
+        let source = self.get_workspace(source_ws_id)?;
+        let target = self.get_workspace(target_ws_id)?;
+
+        let is_protected = protected_branches.iter().any(|b| {
+            *b == target.workspace_id || target.git_branch.as_deref() == Some(*b)
+        }) || matches!(
+            target.workspace_id.as_str(),
+            "main" | "master" | "production"
+        ) || matches!(
+            target.git_branch.as_deref(),
+            Some("main" | "master" | "production")
+        );
+
+        if is_protected {
+            let gate_valid = source.verified
+                && source
+                    .last_gate
+                    .as_ref()
+                    .is_some_and(|g| g.passed && g.tree_hash == source.head_tree);
+            if !gate_valid {
+                return Err(StoreError::UnverifiedWorkspace(source_ws_id.to_string()));
+            }
+        }
+
+        self.merge_workspaces(target_ws_id, source_ws_id, None)
     }
 
     /// Walks the CAS-chained `Operation` log from newest to oldest for `workspace_id`.

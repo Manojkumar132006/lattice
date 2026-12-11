@@ -123,6 +123,10 @@ pub enum OperationKind {
         new_head_tree: ObjectHash,
         conflicts_count: usize,
     },
+    VerificationRecorded {
+        workspace_id: String,
+        gate: PromotionGate,
+    },
 }
 
 /// An immutable, content-addressed entry in the append-only Operation Log.
@@ -132,6 +136,20 @@ pub struct Operation {
     pub timestamp_secs: u64,
     pub actor: String,
     pub kind: OperationKind,
+}
+
+/// Cryptographic attestation produced by `lt verify` for an `AgentWorkspace` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionGate {
+    pub workspace_id: String,
+    pub tree_hash: ObjectHash,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub timestamp_secs: u64,
+    /// SHA-256 attestation over the gate payload.
+    pub attestation_hash: ObjectHash,
 }
 
 /// An isolated working copy assigned to a single coding agent.
@@ -145,6 +163,8 @@ pub struct AgentWorkspace {
     pub head_tree: ObjectHash,
     pub head_op: ObjectHash,
     pub verified: bool,
+    #[serde(default)]
+    pub last_gate: Option<PromotionGate>,
     #[serde(default)]
     pub conflicts: Vec<SemanticConflict>,
 }

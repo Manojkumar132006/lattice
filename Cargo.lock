@@ -434,6 +434,7 @@ dependencies = [
  "lt-core",
  "lt-git",
  "lt-mcp",
+ "lt-sandbox",
  "lt-store",
  "notify",
  "serde",
@@ -475,6 +476,16 @@ dependencies = [
  "thiserror",
  "tiktoken-rs",
  "tokio",
+]
+
+[[package]]
+name = "lt-sandbox"
+version = "0.1.0"
+dependencies = [
+ "lt-core",
+ "lt-store",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
