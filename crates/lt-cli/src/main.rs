@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand};
-use lt_ast::{detect_language, AstEngine};
-use lt_core::{Language, ObjectHash, OperationKind};
+use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
+use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
 use lt_mcp::McpServer;
 use lt_store::{ObjectStore, WorkspaceStore};
 use notify::{RecursiveMode, Watcher};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -37,8 +38,22 @@ enum Commands {
     },
     /// Show the semantic status of modified symbols
     Status,
-    /// View token-level semantic diffs
-    Diff,
+    /// View token-level semantic diffs, SemVer impact, and caller blast radius
+    Diff {
+        /// Old file path (for direct file-pair diff)
+        old_file: Option<PathBuf>,
+        /// New file path (for direct file-pair diff)
+        new_file: Option<PathBuf>,
+        /// Compare an AgentWorkspace's base_tree vs head_tree
+        #[arg(long)]
+        ws: Option<String>,
+    },
+    /// Symbol-level 3-way semantic merge across base, ours, and theirs files
+    Merge {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+    },
     /// Extract a high-density token skeleton for a file
     Skeleton {
         file: PathBuf,
@@ -85,6 +100,23 @@ enum CasCommands {
 
 fn short_hash(hash: &ObjectHash) -> &str {
     &hash.as_str()[..12]
+}
+
+fn print_symbol_diff(c: &lt_core::SymbolDiff) {
+    let tag = match c.change {
+        DiffKind::Added => "[ADDED]",
+        DiffKind::Removed => "[REMOVED]",
+        DiffKind::ModifiedSignature => "[MODIFIED SIGNATURE]",
+        DiffKind::ModifiedLogic => "[MODIFIED LOGIC]",
+        DiffKind::Reformatted => "[REFORMATTED / NO LOGIC CHANGE]",
+    };
+    println!(
+        "{tag} {}::{} ({:?}) [SemVer: {:?}]",
+        c.file_path, c.name, c.kind, c.semver_impact
+    );
+    if !c.impacted_callers.is_empty() {
+        println!("  Blast Radius: {}", c.impacted_callers.join(", "));
+    }
 }
 
 #[tokio::main]
@@ -206,8 +238,112 @@ async fn main() -> anyhow::Result<()> {
             println!("On branch: {}", branch);
             println!("Lattice Token-Tree Status: Clean (All AST nodes indexed)");
         }
-        Commands::Diff => {
-            println!("Lattice Semantic Diff: No uncommitted AST logic mutations");
+        Commands::Diff {
+            old_file,
+            new_file,
+            ws,
+        } => {
+            let engine = AstEngine::new();
+            if let Some(ws_id) = ws {
+                let lt_dir = Path::new(".lt");
+                if !lt_dir.exists() {
+                    anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+                }
+                let store = WorkspaceStore::open(lt_dir)?;
+                let workspace = store.get_workspace(&ws_id)?;
+                let base_files = store.flatten_tree_files(&workspace.base_tree)?;
+                let head_files = store.flatten_tree_files(&workspace.head_tree)?;
+
+                let mut all_paths = BTreeSet::new();
+                all_paths.extend(base_files.keys().cloned());
+                all_paths.extend(head_files.keys().cloned());
+
+                // Build caller corpus from head_files for blast-radius analysis
+                let mut corpus_owned: Vec<(String, String)> = Vec::new();
+                for (path, hash) in &head_files {
+                    if detect_language(path).is_some() {
+                        if let Ok(bytes) = store.cas().get(hash) {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                corpus_owned.push((path.clone(), text));
+                            }
+                        }
+                    }
+                }
+                let corpus: Vec<(&str, &str)> = corpus_owned
+                    .iter()
+                    .map(|(p, s)| (p.as_str(), s.as_str()))
+                    .collect();
+
+                let mut total_changes = 0usize;
+                let mut overall = SemVerImpact::None;
+                for path in all_paths {
+                    let Some(lang) = detect_language(&path) else {
+                        continue;
+                    };
+                    let b_hash = base_files.get(&path);
+                    let h_hash = head_files.get(&path);
+                    if b_hash == h_hash {
+                        continue;
+                    }
+                    let old_src = match b_hash {
+                        Some(h) => String::from_utf8_lossy(&store.cas().get(h)?).to_string(),
+                        None => String::new(),
+                    };
+                    let new_src = match h_hash {
+                        Some(h) => String::from_utf8_lossy(&store.cas().get(h)?).to_string(),
+                        None => String::new(),
+                    };
+                    let report =
+                        semantic_diff_file(&engine, &path, &old_src, &new_src, lang, &corpus)?;
+                    overall = overall.max(report.overall_semver);
+                    for c in report.changes {
+                        total_changes += 1;
+                        print_symbol_diff(&c);
+                    }
+                }
+                if total_changes == 0 {
+                    println!("Lattice Semantic Diff ({ws_id}): No AST logic mutations");
+                } else {
+                    println!("Overall SemVer Impact: {:?}", overall);
+                }
+            } else if let (Some(old_p), Some(new_p)) = (old_file, new_file) {
+                let path_str = new_p.to_str().unwrap_or("");
+                let lang = detect_language(path_str).unwrap_or(Language::Rust);
+                let old_src = std::fs::read_to_string(&old_p)?;
+                let new_src = std::fs::read_to_string(&new_p)?;
+                let corpus = [(path_str, new_src.as_str())];
+                let report =
+                    semantic_diff_file(&engine, path_str, &old_src, &new_src, lang, &corpus)?;
+                if report.changes.is_empty() {
+                    println!("Lattice Semantic Diff: No changes");
+                } else {
+                    for c in &report.changes {
+                        print_symbol_diff(c);
+                    }
+                    println!("Overall SemVer Impact: {:?}", report.overall_semver);
+                }
+            } else {
+                println!("Usage: `lt diff <old> <new>` or `lt diff --ws <workspace-id>`");
+            }
+        }
+        Commands::Merge { base, ours, theirs } => {
+            let path_str = base.to_str().unwrap_or("");
+            let lang = detect_language(path_str).unwrap_or(Language::Rust);
+            let base_src = std::fs::read_to_string(&base)?;
+            let ours_src = std::fs::read_to_string(&ours)?;
+            let theirs_src = std::fs::read_to_string(&theirs)?;
+
+            let engine = AstEngine::new();
+            let result =
+                semantic_merge_file(&engine, path_str, &base_src, &ours_src, &theirs_src, lang)?;
+            println!("{}", result.merged_source);
+            if !result.conflicts.is_empty() {
+                eprintln!(
+                    "--- {} semantic conflict(s) recorded ---",
+                    result.conflicts.len()
+                );
+                std::process::exit(2);
+            }
         }
         Commands::Skeleton {
             file,

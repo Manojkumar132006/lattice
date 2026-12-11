@@ -1,3 +1,9 @@
+pub mod diff;
+pub mod merge;
+
+pub use diff::{find_callers, semantic_diff_file};
+pub use merge::semantic_merge_file;
+
 use lt_core::{AstLogicHash, Language, Symbol, SymbolKind, SymbolSkeleton};
 use sha2::{Digest, Sha256};
 use streaming_iterator::StreamingIterator;

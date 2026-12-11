@@ -386,6 +386,45 @@ impl WorkspaceStore {
         Ok(result)
     }
 
+    /// Flattens a hierarchical `TokenNode::Tree` into `(relative_path -> blob_hash)`
+    /// for comparing two workspace snapshots (`base_tree` vs `head_tree`).
+    pub fn flatten_tree_files(
+        &self,
+        tree_hash: &ObjectHash,
+    ) -> Result<BTreeMap<String, ObjectHash>, StoreError> {
+        let mut out = BTreeMap::new();
+        self.collect_tree_blobs(tree_hash, "", &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_tree_blobs(
+        &self,
+        hash: &ObjectHash,
+        prefix: &str,
+        out: &mut BTreeMap<String, ObjectHash>,
+    ) -> Result<(), StoreError> {
+        let node: TokenNode = self.cas.get_json(hash)?;
+        if let TokenNode::Tree { entries } = node {
+            for (name, child_hash) in entries {
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                // Try reading as a nested Tree; if it's raw blob bytes, record it as a file.
+                match self.cas.get_json::<TokenNode>(&child_hash) {
+                    Ok(TokenNode::Tree { .. }) => {
+                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                    }
+                    _ => {
+                        out.insert(rel, child_hash);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Walks the CAS-chained `Operation` log from newest to oldest for `workspace_id`.
     pub fn workspace_history(
         &self,

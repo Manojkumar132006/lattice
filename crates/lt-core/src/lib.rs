@@ -18,7 +18,7 @@ pub enum Language {
 }
 
 /// The kind of semantic symbol extracted from an AST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SymbolKind {
     Function,
     Method,
@@ -132,6 +132,52 @@ pub enum SemVerImpact {
     Patch,
     Minor,
     Major,
+}
+
+/// Classification of a symbol-level semantic diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    ModifiedSignature,
+    ModifiedLogic,
+    Reformatted,
+}
+
+/// A single symbol-level change with its SemVer impact and caller blast radius.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolDiff {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub file_path: String,
+    pub change: DiffKind,
+    pub semver_impact: SemVerImpact,
+    pub impacted_callers: Vec<String>,
+}
+
+/// Aggregated semantic diff report across one or more files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticDiffReport {
+    pub changes: Vec<SymbolDiff>,
+    pub overall_semver: SemVerImpact,
+}
+
+/// First-class conflict emitted when two concurrent changes mutate the same symbol's logic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticConflict {
+    pub symbol_name: String,
+    pub file_path: String,
+    pub base_hash: Option<AstLogicHash>,
+    pub ours_hash: Option<AstLogicHash>,
+    pub theirs_hash: Option<AstLogicHash>,
+}
+
+/// Result of a symbol-level 3-way semantic merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeResult {
+    pub merged_source: String,
+    pub conflicts: Vec<SemanticConflict>,
+    pub auto_merged_symbols: Vec<String>,
 }
 
 /// A discrete named symbol within a source file.
