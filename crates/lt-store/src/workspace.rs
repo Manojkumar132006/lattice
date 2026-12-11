@@ -1,5 +1,6 @@
 use crate::cas::{ObjectStore, StoreError};
 use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, TokenNode};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -8,24 +9,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const IGNORED_DIRS: &[&str] = &[".git", ".lt", "target", "node_modules"];
+const MAX_CAS_RETRIES: usize = 5;
 
-/// Manages isolated `AgentWorkspace` pointer files under `.lt/workspaces/`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StatEntry {
+    size: u64,
+    mtime_ns: i128,
+    inode: u64,
+    hash: ObjectHash,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StatCache {
+    entries: BTreeMap<String, StatEntry>,
+}
+
+/// Manages isolated `AgentWorkspace` pointer files under `.lt/workspaces/`,
+/// hierarchical directory `TokenNode::Tree` snapshots, stat-cache acceleration,
 /// and CAS-chained `Operation` objects inside `ObjectStore`.
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
     cas: ObjectStore,
+    lt_root: PathBuf,
     workspaces_dir: PathBuf,
 }
 
 impl WorkspaceStore {
     /// Opens or initializes workspace storage inside `<lt_dir>/workspaces`.
     pub fn open(lt_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let lt_root = lt_dir.as_ref();
-        let cas = ObjectStore::open(lt_root)?;
+        let lt_root = lt_dir.as_ref().to_path_buf();
+        let cas = ObjectStore::open(&lt_root)?;
         let workspaces_dir = lt_root.join("workspaces");
         fs::create_dir_all(&workspaces_dir)?;
         Ok(Self {
             cas,
+            lt_root,
             workspaces_dir,
         })
     }
@@ -50,6 +68,28 @@ impl WorkspaceStore {
         Ok(self.workspaces_dir.join(format!("{workspace_id}.json")))
     }
 
+    fn stat_cache_path(&self) -> PathBuf {
+        self.lt_root.join("stat_cache.json")
+    }
+
+    fn load_stat_cache(&self) -> StatCache {
+        let path = self.stat_cache_path();
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_stat_cache(&self, cache: &StatCache) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(cache)?;
+        let mut temp = NamedTempFile::new_in(&self.lt_root)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.stat_cache_path())
+            .map_err(|e| StoreError::Io(e.error))?;
+        Ok(())
+    }
+
     fn write_workspace_atomic(&self, ws: &AgentWorkspace) -> Result<(), StoreError> {
         let dest = self.workspace_path(&ws.workspace_id)?;
         let bytes = serde_json::to_vec_pretty(ws)?;
@@ -67,45 +107,99 @@ impl WorkspaceStore {
             .unwrap_or(0)
     }
 
-    /// Recursively snapshots `repo_root` into content-addressed blobs and
-    /// stores a deterministic `TokenNode::Tree` root in `ObjectStore`.
-    pub fn snapshot_directory(&self, repo_root: &Path) -> Result<ObjectHash, StoreError> {
-        let mut entries = BTreeMap::new();
-        self.collect_dir_entries(repo_root, repo_root, &mut entries)?;
-        let tree = TokenNode::Tree { entries };
-        self.cas.put_json(&tree)
+    fn file_stat_key(meta: &fs::Metadata) -> (u64, i128, u64) {
+        let size = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+
+        (size, mtime_ns, inode)
     }
 
-    fn collect_dir_entries(
+    /// Recursively snapshots `repo_root` into a **hierarchical** Merkle tree
+    /// (one `TokenNode::Tree` per directory), using the local Stat Cache to
+    /// skip reading and re-hashing unchanged files.
+    pub fn snapshot_directory(&self, repo_root: &Path) -> Result<ObjectHash, StoreError> {
+        let prev_cache = self.load_stat_cache();
+        let mut next_cache = StatCache::default();
+        let root_hash = self.build_dir_tree(repo_root, repo_root, &prev_cache, &mut next_cache)?;
+        self.save_stat_cache(&next_cache)?;
+        Ok(root_hash)
+    }
+
+    fn build_dir_tree(
         &self,
         root: &Path,
         current: &Path,
-        entries: &mut BTreeMap<String, ObjectHash>,
-    ) -> Result<(), StoreError> {
+        prev_cache: &StatCache,
+        next_cache: &mut StatCache,
+    ) -> Result<ObjectHash, StoreError> {
+        let mut entries = BTreeMap::new();
+
         for entry in fs::read_dir(current)? {
             let entry = entry?;
             let path = entry.path();
             let file_name = entry.file_name();
-            let name_str = file_name.to_string_lossy();
+            let name_str = file_name.to_string_lossy().to_string();
             let file_type = entry.file_type()?;
 
             if file_type.is_dir() {
-                if IGNORED_DIRS.contains(&name_str.as_ref()) {
+                if IGNORED_DIRS.contains(&name_str.as_str()) {
                     continue;
                 }
-                self.collect_dir_entries(root, &path, entries)?;
+                let child_tree_hash =
+                    self.build_dir_tree(root, &path, prev_cache, next_cache)?;
+                entries.insert(name_str, child_tree_hash);
             } else if file_type.is_file() {
                 let rel = path
                     .strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let bytes = fs::read(&path)?;
-                let blob_hash = self.cas.put(&bytes)?;
-                entries.insert(rel, blob_hash);
+
+                let meta = entry.metadata()?;
+                let (size, mtime_ns, inode) = Self::file_stat_key(&meta);
+
+                let blob_hash = match prev_cache.entries.get(&rel) {
+                    Some(cached)
+                        if cached.size == size
+                            && cached.mtime_ns == mtime_ns
+                            && cached.inode == inode =>
+                    {
+                        cached.hash.clone()
+                    }
+                    _ => {
+                        let bytes = fs::read(&path)?;
+                        self.cas.put(&bytes)?
+                    }
+                };
+
+                next_cache.entries.insert(
+                    rel,
+                    StatEntry {
+                        size,
+                        mtime_ns,
+                        inode,
+                        hash: blob_hash.clone(),
+                    },
+                );
+                entries.insert(name_str, blob_hash);
             }
         }
-        Ok(())
+
+        let tree = TokenNode::Tree { entries };
+        self.cas.put_json(&tree)
     }
 
     /// Creates a new isolated `AgentWorkspace` pinned to a snapshot of `repo_root`.
@@ -168,16 +262,25 @@ impl WorkspaceStore {
         Ok(ws)
     }
 
-    /// Snapshots `repo_root` and appends a `SnapshotRecorded` operation to `workspace_id`.
-    pub fn record_snapshot(
+    /// Optimistic CAS snapshot: only commits if `workspace.head_op == expected_head_op`,
+    /// preventing silent lost updates under concurrent writers.
+    pub fn record_snapshot_if_match(
         &self,
         repo_root: &Path,
         workspace_id: &str,
+        expected_head_op: &ObjectHash,
         message: &str,
     ) -> Result<AgentWorkspace, StoreError> {
         let mut ws = self.get_workspace(workspace_id)?;
-        let tree_hash = self.snapshot_directory(repo_root)?;
+        if &ws.head_op != expected_head_op {
+            return Err(StoreError::ConcurrentModification {
+                workspace_id: workspace_id.to_string(),
+                expected: expected_head_op.clone(),
+                actual: ws.head_op,
+            });
+        }
 
+        let tree_hash = self.snapshot_directory(repo_root)?;
         let op = Operation {
             prev_op: Some(ws.head_op.clone()),
             timestamp_secs: Self::now_secs(),
@@ -190,11 +293,49 @@ impl WorkspaceStore {
         };
         let new_op = self.cas.put_json(&op)?;
 
+        // Re-verify head_op right before swapping the atomic pointer.
+        let latest = self.get_workspace(workspace_id)?;
+        if &latest.head_op != expected_head_op {
+            return Err(StoreError::ConcurrentModification {
+                workspace_id: workspace_id.to_string(),
+                expected: expected_head_op.clone(),
+                actual: latest.head_op,
+            });
+        }
+
         ws.head_tree = tree_hash;
         ws.head_op = new_op;
         ws.verified = false;
         self.write_workspace_atomic(&ws)?;
         Ok(ws)
+    }
+
+    /// Snapshots `repo_root` and appends a `SnapshotRecorded` operation to `workspace_id`,
+    /// retrying cleanly if another writer raced on `head_op`.
+    pub fn record_snapshot(
+        &self,
+        repo_root: &Path,
+        workspace_id: &str,
+        message: &str,
+    ) -> Result<AgentWorkspace, StoreError> {
+        for attempt in 0..MAX_CAS_RETRIES {
+            let current = self.get_workspace(workspace_id)?;
+            match self.record_snapshot_if_match(
+                repo_root,
+                workspace_id,
+                &current.head_op,
+                message,
+            ) {
+                Ok(ws) => return Ok(ws),
+                Err(StoreError::ConcurrentModification { .. })
+                    if attempt + 1 < MAX_CAS_RETRIES =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("retry loop always returns or errors")
     }
 
     /// Loads a single `AgentWorkspace` by ID.

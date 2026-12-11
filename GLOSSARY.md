@@ -64,6 +64,10 @@ _Avoid_: PR, line diff, patch
 A working directory containing both `.git/` and `.lt/`, allowing transparent synchronization between standard Git tools and the **Token Tree** engine.
 _Avoid_: Dual repo, hybrid checkout
 
+**Stat Cache**:
+A per-workspace metadata index mapping file paths to filesystem attributes and their cached content hashes so unchanged files are skipped during **Token Tree** snapshots.
+_Avoid_: Git index, staging area
+
 **Company-Wide Context Graph**:
 A cross-repository index of **Symbols**, **AST Logic Hashes**, and dependency edges hosted by **`lt-server`** so agents can query across an entire organization's codebase.
 _Avoid_: Monorepo index, global search

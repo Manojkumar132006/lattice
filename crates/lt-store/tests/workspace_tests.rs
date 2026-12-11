@@ -4,7 +4,7 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
-fn snapshot_directory_ignores_git_lt_target_and_node_modules() {
+fn snapshot_directory_builds_hierarchical_tree_and_ignores_build_dirs() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
 
@@ -20,16 +20,60 @@ fn snapshot_directory_ignores_git_lt_target_and_node_modules() {
     fs::write(repo.join("node_modules/pkg/index.js"), b"module.exports = {}").unwrap();
 
     let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
-    let tree_hash = store.snapshot_directory(repo).unwrap();
-    let node: TokenNode = store.cas().get_json(&tree_hash).unwrap();
+    let root_hash = store.snapshot_directory(repo).unwrap();
+    let root_node: TokenNode = store.cas().get_json(&root_hash).unwrap();
 
-    match node {
+    let src_hash = match root_node {
         TokenNode::Tree { entries } => {
             assert_eq!(entries.len(), 1);
-            assert!(entries.contains_key("src/main.rs"));
+            entries.get("src").expect("expected 'src' subtree").clone()
         }
         other => panic!("expected TokenNode::Tree, got {other:?}"),
+    };
+
+    let src_node: TokenNode = store.cas().get_json(&src_hash).unwrap();
+    match src_node {
+        TokenNode::Tree { entries } => {
+            assert_eq!(entries.len(), 1);
+            assert!(entries.contains_key("main.rs"));
+        }
+        other => panic!("expected TokenNode::Tree for src, got {other:?}"),
     }
+}
+
+#[test]
+fn hierarchical_tree_shares_unchanged_subtrees_and_populates_stat_cache() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+
+    fs::create_dir_all(repo.join("dir_a")).unwrap();
+    fs::create_dir_all(repo.join("dir_b")).unwrap();
+    fs::write(repo.join("dir_a/a.rs"), b"pub fn a() {}\n").unwrap();
+    fs::write(repo.join("dir_b/b.rs"), b"pub fn b() {}\n").unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    let root1 = store.snapshot_directory(repo).unwrap();
+    assert!(repo.join(".lt/stat_cache.json").exists());
+
+    let tree1: TokenNode = store.cas().get_json(&root1).unwrap();
+    let (a1, b1) = match tree1 {
+        TokenNode::Tree { entries } => (entries["dir_a"].clone(), entries["dir_b"].clone()),
+        _ => panic!("expected root Tree"),
+    };
+
+    // Mutate only dir_a/a.rs; dir_b must retain the exact same subtree ObjectHash
+    fs::write(repo.join("dir_a/a.rs"), b"pub fn a_v2() {}\n").unwrap();
+    let root2 = store.snapshot_directory(repo).unwrap();
+    assert_ne!(root1, root2);
+
+    let tree2: TokenNode = store.cas().get_json(&root2).unwrap();
+    let (a2, b2) = match tree2 {
+        TokenNode::Tree { entries } => (entries["dir_a"].clone(), entries["dir_b"].clone()),
+        _ => panic!("expected root Tree"),
+    };
+
+    assert_ne!(a1, a2);
+    assert_eq!(b1, b2, "unchanged subtree must keep identical ObjectHash");
 }
 
 #[test]
@@ -97,4 +141,27 @@ fn record_snapshot_chains_operations_and_isolates_concurrent_agents() {
     ));
     assert_eq!(history[0].1.prev_op.as_ref(), Some(&history[1].0));
     assert_eq!(history[1].1.prev_op, None);
+}
+
+#[test]
+fn optimistic_cas_rejects_stale_head_op_to_prevent_lost_updates() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    fs::write(repo.join("app.rs"), b"pub fn v1() {}\n").unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    let ws = store.create_workspace(repo, "agent-1", None).unwrap();
+    let stale_op = ws.head_op.clone();
+
+    fs::write(repo.join("app.rs"), b"pub fn v2() {}\n").unwrap();
+    store
+        .record_snapshot_if_match(repo, "agent-1", &stale_op, "first writer")
+        .unwrap();
+
+    // Second writer still holding `stale_op` must be rejected with ConcurrentModification
+    fs::write(repo.join("app.rs"), b"pub fn v3() {}\n").unwrap();
+    let err = store
+        .record_snapshot_if_match(repo, "agent-1", &stale_op, "stale writer")
+        .unwrap_err();
+    assert!(matches!(err, StoreError::ConcurrentModification { .. }));
 }

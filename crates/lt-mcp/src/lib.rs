@@ -72,6 +72,18 @@ impl McpServer {
                 result: Some(json!({
                     "tools": [
                         {
+                            "name": "lt_workspace_snapshot",
+                            "description": "IMPORTANT: Call this BEFORE making code edits in an AgentWorkspace to record a clean baseline snapshot in the Operation Log.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "workspace_id": { "type": "string" },
+                                    "message": { "type": "string" }
+                                },
+                                "required": ["workspace_id"]
+                            }
+                        },
+                        {
                             "name": "lt_get_symbol_skeleton",
                             "description": "Extracts high-density symbol skeletons from a source file, stripping bodies to minimize tokens.",
                             "inputSchema": {

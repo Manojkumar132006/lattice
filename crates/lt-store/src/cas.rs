@@ -31,6 +31,13 @@ pub enum StoreError {
     #[error("workspace not found: {0}")]
     WorkspaceNotFound(String),
 
+    #[error("concurrent modification on workspace '{workspace_id}' (expected {expected}, got {actual})")]
+    ConcurrentModification {
+        workspace_id: String,
+        expected: ObjectHash,
+        actual: ObjectHash,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

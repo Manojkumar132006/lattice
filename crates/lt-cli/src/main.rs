@@ -40,6 +40,12 @@ enum Commands {
     Diff,
     /// Extract a high-density token skeleton for a file
     Skeleton { file: PathBuf },
+    /// Watch a workspace and automatically record incremental snapshots on change
+    Watch {
+        workspace_id: String,
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
+    },
     /// Start the Model Context Protocol (MCP) server for AI agents
     Mcp,
 }
@@ -215,6 +221,36 @@ async fn main() -> anyhow::Result<()> {
             println!("--- High-Density Skeleton ({}) ---", file.display());
             println!("{}", skeleton.skeleton_code);
             println!("--- Extracted {} symbols ---", skeleton.symbols.len());
+        }
+        Commands::Watch {
+            workspace_id,
+            interval_ms,
+        } => {
+            let root = Path::new(".");
+            let lt_dir = root.join(".lt");
+            if !lt_dir.exists() {
+                anyhow::bail!("Not a Lattice repository (run `lt init` first)");
+            }
+            let store = WorkspaceStore::open(&lt_dir)?;
+            let mut last_tree = store.get_workspace(&workspace_id)?.head_tree;
+            println!(
+                "Watching workspace '{}' every {}ms (Ctrl+C to stop)...",
+                workspace_id, interval_ms
+            );
+
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+                let current_tree = store.snapshot_directory(root)?;
+                if current_tree != last_tree {
+                    let ws = store.record_snapshot(root, &workspace_id, "auto-watch")?;
+                    last_tree = ws.head_tree.clone();
+                    println!(
+                        "[watch] snapshot {} -> op {}",
+                        short_hash(&ws.head_tree),
+                        short_hash(&ws.head_op)
+                    );
+                }
+            }
         }
         Commands::Mcp => {
             let server = McpServer::new();

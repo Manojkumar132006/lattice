@@ -1,6 +1,6 @@
 # 06: Native MCP Server, Enterprise Git Co-Location & `lt-server` Foundation
 
-**What to build:** Complete `lt mcp` (`tools/call` for `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, `lt_workspace_verify`), wire `lt-git` using `gix` for local Git-binary-independent object/ref/diff operations (`refs/lattice/*` + `SemanticPullRequest` briefs) with an optional `git` CLI fallback for remote `push`/auth/LFS/hooks/signing, and scaffold `lt-server` for self-hosted company-wide context graphs and multi-agent sprint coordination.
+**What to build:** Complete `lt mcp` (`tools/call` for `lt_workspace_snapshot`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, `lt_workspace_verify`), wire `lt-git` using `gix` for local Git-binary-independent object/ref/diff operations (`refs/lattice/*` + `SemanticPullRequest` briefs) with an optional `git` CLI fallback for remote `push`/auth/LFS/hooks/signing, and scaffold `lt-server` for self-hosted company-wide context graphs and multi-agent sprint coordination.
 
 **Blocked by:** 04: Symbol-Level 3-Way Semantic Merge, 05: Ephemeral CoW Verification Sandbox
 

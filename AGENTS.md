@@ -1,6 +1,11 @@
 # Lattice Agent Guide
 
-This repository contains **Lattice**, an AI-native, Git-compatible codebase infrastructure platform.
+This repository contains **Lattice**, an AI-native, Git-compatible Super VCS.
+
+## Agent Workflow Rules
+
+- **Snapshot Before Edits:** Before making code edits inside an **Agent Workspace**, call the `lt_workspace_snapshot` MCP tool (or run `lt ws snapshot <workspace-id>`) so your baseline state is recorded in the **Operation Log**.
+- **Tests in Separate Files:** Keep implementation files focused; place unit and integration tests in `crates/<crate>/tests/`.
 
 ## Agent skills
 
