@@ -428,6 +428,7 @@ name = "lt-store"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "lt-ast",
  "lt-core",
  "serde",
  "serde_json",
