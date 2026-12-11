@@ -69,3 +69,58 @@ fn cli_ws_lifecycle_without_touching_git_head() {
     let git_head_after = fs::read_to_string(repo.join(".git/HEAD")).unwrap();
     assert_eq!(git_head_after, git_head_before);
 }
+
+#[test]
+fn cli_watch_records_realtime_snapshot_on_file_change() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let lt_bin = env!("CARGO_BIN_EXE_lt");
+
+    fs::write(repo.join("main.rs"), b"fn main() {}\n").unwrap();
+
+    assert!(Command::new(lt_bin)
+        .arg("init")
+        .current_dir(repo)
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    assert!(Command::new(lt_bin)
+        .args(["ws", "create", "watch-agent"])
+        .current_dir(repo)
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let mut watcher = Command::new(lt_bin)
+        .args(["watch", "watch-agent", "--debounce-ms", "50"])
+        .current_dir(repo)
+        .spawn()
+        .unwrap();
+
+    // Give OS FSEvents/inotify a moment to register the watch, then modify a file.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    fs::write(repo.join("main.rs"), b"fn main() { println!(\"watched\"); }\n").unwrap();
+
+    let mut recorded = false;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let status_out = Command::new(lt_bin)
+            .args(["ws", "status", "watch-agent"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        let status_str = String::from_utf8(status_out.stdout).unwrap();
+        if status_str.contains("SnapshotRecorded (auto-watch)") {
+            recorded = true;
+            break;
+        }
+    }
+
+    let _ = watcher.kill();
+    let _ = watcher.wait();
+
+    assert!(recorded, "lt watch did not record an auto-watch snapshot after file edit");
+}

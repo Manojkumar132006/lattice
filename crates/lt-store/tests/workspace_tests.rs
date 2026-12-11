@@ -165,3 +165,34 @@ fn optimistic_cas_rejects_stale_head_op_to_prevent_lost_updates() {
         .unwrap_err();
     assert!(matches!(err, StoreError::ConcurrentModification { .. }));
 }
+
+#[test]
+fn parallel_record_snapshot_calls_retry_cleanly_with_zero_lost_updates() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    fs::write(repo.join("seed.rs"), b"pub fn seed() {}\n").unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.create_workspace(repo, "shared-ws", None).unwrap();
+
+    let thread_count = 8usize;
+    std::thread::scope(|s| {
+        for idx in 0..thread_count {
+            let store_ref = &store;
+            s.spawn(move || {
+                let file_name = format!("worker_{idx}.rs");
+                fs::write(repo.join(file_name), format!("pub fn w{idx}() {{}}\n")).unwrap();
+                store_ref
+                    .record_snapshot(repo, "shared-ws", &format!("worker-{idx}"))
+                    .expect("optimistic CAS retry must succeed");
+            });
+        }
+    });
+
+    let history = store.workspace_history("shared-ws").unwrap();
+    assert_eq!(
+        history.len(),
+        1 + thread_count,
+        "expected 1 WorkspaceCreated + {thread_count} SnapshotRecorded with zero lost updates"
+    );
+}

@@ -4,6 +4,7 @@ use lt_core::{Language, ObjectHash, OperationKind};
 use lt_git::GitBridge;
 use lt_mcp::McpServer;
 use lt_store::{ObjectStore, WorkspaceStore};
+use notify::{RecursiveMode, Watcher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -43,8 +44,8 @@ enum Commands {
     /// Watch a workspace and automatically record incremental snapshots on change
     Watch {
         workspace_id: String,
-        #[arg(long, default_value_t = 200)]
-        interval_ms: u64,
+        #[arg(long, default_value_t = 50)]
+        debounce_ms: u64,
     },
     /// Start the Model Context Protocol (MCP) server for AI agents
     Mcp,
@@ -224,25 +225,47 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Watch {
             workspace_id,
-            interval_ms,
+            debounce_ms,
         } => {
-            let root = Path::new(".");
+            let root = std::fs::canonicalize(".")?;
             let lt_dir = root.join(".lt");
             if !lt_dir.exists() {
                 anyhow::bail!("Not a Lattice repository (run `lt init` first)");
             }
             let store = WorkspaceStore::open(&lt_dir)?;
             let mut last_tree = store.get_workspace(&workspace_id)?.head_tree;
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let mut watcher =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res {
+                        let relevant = event.paths.iter().any(|p| {
+                            !p.components().any(|c| {
+                                matches!(
+                                    c.as_os_str().to_str(),
+                                    Some(".git" | ".lt" | "target" | "node_modules")
+                                )
+                            })
+                        });
+                        if relevant {
+                            let _ = tx.send(());
+                        }
+                    }
+                })?;
+
+            watcher.watch(&root, RecursiveMode::Recursive)?;
             println!(
-                "Watching workspace '{}' every {}ms (Ctrl+C to stop)...",
-                workspace_id, interval_ms
+                "Watching workspace '{}' (OS events, {}ms debounce)...",
+                workspace_id, debounce_ms
             );
 
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
-                let current_tree = store.snapshot_directory(root)?;
+            while rx.recv().await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+                while rx.try_recv().is_ok() {}
+
+                let current_tree = store.snapshot_directory(&root)?;
                 if current_tree != last_tree {
-                    let ws = store.record_snapshot(root, &workspace_id, "auto-watch")?;
+                    let ws = store.record_snapshot(&root, &workspace_id, "auto-watch")?;
                     last_tree = ws.head_tree.clone();
                     println!(
                         "[watch] snapshot {} -> op {}",

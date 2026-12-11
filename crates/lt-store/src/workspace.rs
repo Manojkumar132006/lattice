@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const IGNORED_DIRS: &[&str] = &[".git", ".lt", "target", "node_modules"];
-const MAX_CAS_RETRIES: usize = 5;
+const MAX_CAS_RETRIES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StatEntry {
@@ -66,6 +66,23 @@ impl WorkspaceStore {
     fn workspace_path(&self, workspace_id: &str) -> Result<PathBuf, StoreError> {
         Self::validate_id(workspace_id)?;
         Ok(self.workspaces_dir.join(format!("{workspace_id}.json")))
+    }
+
+    fn workspace_lock_path(&self, workspace_id: &str) -> Result<PathBuf, StoreError> {
+        Self::validate_id(workspace_id)?;
+        Ok(self.workspaces_dir.join(format!("{workspace_id}.lock")))
+    }
+
+    fn lock_workspace(&self, workspace_id: &str) -> Result<fs::File, StoreError> {
+        let lock_path = self.workspace_lock_path(workspace_id)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(file)
     }
 
     fn stat_cache_path(&self) -> PathBuf {
@@ -293,7 +310,9 @@ impl WorkspaceStore {
         };
         let new_op = self.cas.put_json(&op)?;
 
-        // Re-verify head_op right before swapping the atomic pointer.
+        // Acquire the per-workspace advisory lock for the atomic check-and-swap so
+        // concurrent threads/processes cannot suffer a TOCTOU lost update.
+        let _guard = self.lock_workspace(workspace_id)?;
         let latest = self.get_workspace(workspace_id)?;
         if &latest.head_op != expected_head_op {
             return Err(StoreError::ConcurrentModification {
