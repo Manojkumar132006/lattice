@@ -48,6 +48,14 @@ _Avoid_: Git log, audit table, history file
 A 3-way merge performed at the **Symbol** and AST node level rather than raw text lines, automatically merging disjoint symbols in the same file and ignoring formatting churn.
 _Avoid_: Git merge, line merge, rebase
 
+**Semantic Conflict**:
+A first-class conflict record emitted when two concurrent changes mutate the logic of the same **Symbol** incompatibly, stored inside the resulting state without aborting operations.
+_Avoid_: Conflict marker, merge failure
+
+**Semantic Rebase**:
+Replaying an **Agent Workspace**'s **Symbol**-level changes onto a newer base **Token Tree**, auto-rebasing disjoint symbols and recording any **Semantic Conflict** without leaving a broken state.
+_Avoid_: Interactive rebase, detached HEAD
+
 **Blast Radius**:
 The transitive set of downstream **Symbols**, call sites, and public API contracts impacted by a proposed logic mutation.
 _Avoid_: Affected files, dependency list
