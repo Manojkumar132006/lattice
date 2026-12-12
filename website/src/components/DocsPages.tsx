@@ -22,13 +22,23 @@ export function QuickstartGuide() {
       <h2>Install via Homebrew (macOS / Linux)</h2>
       <CodeBlock code={HOMEBREW_INSTALL} language="bash" label="Homebrew" />
 
-      <h2>Install from Source (Cargo)</h2>
-      <p>Requires Rust 1.80+:</p>
+      <h2>Install from Source (Cargo — macOS, Linux & Windows)</h2>
+      <p>
+        Requires Rust 1.80+. On Windows, also install{' '}
+        <a href="https://visualstudio.microsoft.com/visual-cpp-build-tools/" target="_blank" rel="noreferrer">
+          Visual Studio C++ Build Tools
+        </a>{' '}
+        (<strong>Desktop development with C++</strong> workload) for Tree-sitter grammars:
+      </p>
       <CodeBlock
         code={`git clone https://github.com/Manojkumar132006/lattice.git\ncd lattice\n${CARGO_INSTALL}\nlt --version`}
         language="bash"
         label="Cargo"
       />
+
+      <h2>Windows (WSL2 — Fast Prebuilt Path)</h2>
+      <p>If you use WSL2, you can install the prebuilt binary via Homebrew:</p>
+      <CodeBlock code={HOMEBREW_INSTALL} language="bash" label="WSL2 / Homebrew" />
 
       <h2>Initialize in any Git repository</h2>
       <p>

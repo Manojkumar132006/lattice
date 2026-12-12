@@ -309,7 +309,7 @@ export default function App() {
             >
               <img src="./lattice-logo.png" alt="Lattice" width={24} height={24} style={{ borderRadius: 5 }} />
               <span>Lattice</span>
-              <span className="brand-badge">lt v0.1.0</span>
+              <span className="brand-badge">lt v0.2.0</span>
             </a>
           </div>
 
