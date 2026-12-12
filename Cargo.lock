@@ -1468,6 +1468,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lt-server"
+version = "0.1.0"
+dependencies = [
+ "lt-core",
+ "lt-mcp",
+ "lt-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "lt-store"
 version = "0.1.0"
 dependencies = [
