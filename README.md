@@ -31,7 +31,7 @@ Git tracks raw text lines for humans. Coding agents think in **symbols, syntax t
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew install Manojkumar132006/lattice/lattice
+brew install Manojkumar132006/tap/lattice
 ```
 
 ### From Source (Cargo)
