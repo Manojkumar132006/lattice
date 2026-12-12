@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -94,9 +94,6 @@ enum Commands {
         #[arg(long, default_value = "cargo test --workspace")]
         cmd: String,
     },
-    /// Launch the interactive terminal UI (Workspaces, Skeletons, Semantic Diff, Benchmarks)
-    #[command(alias = "tui")]
-    Ui,
 }
 
 #[derive(Subcommand)]
@@ -164,8 +161,12 @@ fn print_symbol_diff(c: &lt_core::SymbolDiff) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        let root = std::fs::canonicalize(".")?;
+        return tui::run_tui(&root);
+    };
 
-    match cli.command {
+    match command {
         Commands::Init { path } => {
             let lt_dir = path.join(".lt");
             WorkspaceStore::open(&lt_dir)?;
@@ -612,10 +613,6 @@ async fn main() -> anyhow::Result<()> {
                     short_hash(&gate.attestation_hash)
                 );
             }
-        }
-        Commands::Ui => {
-            let root = std::fs::canonicalize(".")?;
-            tui::run_tui(&root)?;
         }
     }
 

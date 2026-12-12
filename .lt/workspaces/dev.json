@@ -3,8 +3,8 @@
   "agent_id": "dev",
   "git_branch": "main",
   "base_tree": "1d3a96cd3a27ab7cd48334fa7a56cdbd20fb45daae9a7a5f21a0d91d77a7de27",
-  "head_tree": "ede5fe8cae58d7edff96928c1cc3cf51a67b3d8f55c72784ea68201efde7f962",
-  "head_op": "231270ad96ffa8a0d41a5e776cf25e22099698735159c45d52269d1bf38b8776",
+  "head_tree": "bf35d1ad8513ba086b9ad9b24033b86a6dee18a90c96bd0e13e0e49b31da2b91",
+  "head_op": "973c2bae3c9eece50e44b63c52bf9394c0c3361469ff5f1107c6ea2a154199fb",
   "verified": false,
   "last_gate": {
     "workspace_id": "dev",

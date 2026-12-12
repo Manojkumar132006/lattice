@@ -126,10 +126,10 @@ Add `.mcp.json` at your repository root (already included in this repo):
 }
 ```
 
-Inspect real `o200k_base` token savings from your MCP sessions or launch the interactive TUI (`lt ui`) at any time:
+Inspect real `o200k_base` token savings from your MCP sessions or launch the interactive TUI (just run `lt` with no subcommand):
 
 ```bash
-lt ui
+lt          # opens the interactive TUI (use `lt --help` for commands)
 lt metrics
 lt bench
 ```
