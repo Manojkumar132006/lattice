@@ -66,9 +66,24 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
+  const [latestVersion, setLatestVersion] = useState('v0.2.1');
 
   useEffect(() => {
     setMounted(true);
+    let cancelled = false;
+    fetch('https://api.github.com/repos/Manojkumar132006/lattice/releases/latest')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.tag_name === 'string') {
+          setLatestVersion(data.tag_name);
+        }
+      })
+      .catch(() => {
+        // Keep fallback version when offline or rate-limited
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -309,7 +324,7 @@ export default function App() {
             >
               <img src="./lattice-logo.png" alt="Lattice" width={24} height={24} style={{ borderRadius: 5 }} />
               <span>Lattice</span>
-              <span className="brand-badge">lt v0.2.0</span>
+              <span className="brand-badge">lt {latestVersion}</span>
             </a>
           </div>
 
