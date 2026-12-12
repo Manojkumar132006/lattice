@@ -1,8 +1,8 @@
 class Lattice < Formula
   desc "AI-native, Git-compatible Super VCS (lt CLI)"
   homepage "https://github.com/Manojkumar132006/lattice"
-  url "https://github.com/Manojkumar132006/lattice/archive/refs/heads/main.tar.gz"
-  version "0.1.0"
+  url "https://github.com/Manojkumar132006/lattice/archive/refs/tags/v0.1.1.tar.gz"
+  version "0.1.1"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/Manojkumar132006/lattice.git", branch: "main"
 
