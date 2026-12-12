@@ -75,7 +75,7 @@ Open **MCP Servers** in Antigravity settings and add:
 }
 ```
 
-*(If your GUI does not inherit `/opt/homebrew/bin` in `PATH`, use the full path from `which lt`, e.g. `"/opt/homebrew/bin/lt"`.)*
+*(If your GUI does not inherit `PATH`, use the full path from `which lt` on macOS/Linux — e.g. `"/opt/homebrew/bin/lt"` — or `where lt` on Windows — e.g. `"C:\\Users\\<you>\\.cargo\\bin\\lt.exe"`.)*
 
 ### OpenAI Codex CLI
 
