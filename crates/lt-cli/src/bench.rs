@@ -33,31 +33,35 @@ pub struct BenchReport {
 }
 
 pub fn collect_source_files(root: &Path) -> Vec<PathBuf> {
+    const MAX_FILES: usize = 1000;
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if files.len() >= MAX_FILES {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if files.len() >= MAX_FILES {
+                break;
+            }
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if path.is_dir() {
-                if matches!(
-                    name_str.as_ref(),
-                    ".git" | ".lt" | "target" | "node_modules" | ".scratch"
-                ) {
+                if name_str.starts_with('.')
+                    || matches!(
+                        name_str.as_ref(),
+                        "target" | "node_modules" | "Library" | "Applications" | "dist" | "build" | "venv"
+                    )
+                {
                     continue;
                 }
                 stack.push(path);
-            } else if path.is_file() {
-                // Skip test fixtures / tests directory from primary src benchmark if crates/ exists,
-                // or include all supported files; let's include all non-test source files or all supported files.
-                // Grouping by top-level crate or directory makes the table super informative.
-                if detect_language(&path.to_string_lossy()).is_some() {
-                    files.push(path);
-                }
+            } else if path.is_file() && detect_language(&path.to_string_lossy()).is_some() {
+                files.push(path);
             }
         }
     }

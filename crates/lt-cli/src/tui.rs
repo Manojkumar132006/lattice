@@ -144,6 +144,16 @@ impl App {
 
     pub fn refresh_all(&mut self) {
         self.lt_initialized = self.root.join(".lt").exists();
+        if !self.lt_initialized {
+            self.workspaces.clear();
+            self.ws_history.clear();
+            self.files.clear();
+            self.skeleton_preview = None;
+            self.diff_changes.clear();
+            self.bench_report = None;
+            self.status_msg = "Not initialized — run `lt init` here or press q to quit".to_string();
+            return;
+        }
         self.files = collect_source_files(&self.root);
         if self.file_idx >= self.files.len() {
             self.file_idx = 0;
@@ -152,7 +162,7 @@ impl App {
         self.load_selected_skeleton();
         self.load_selected_diff();
         self.load_mcp_summary();
-        if self.tab == Tab::Benchmarks || self.bench_report.is_none() {
+        if self.tab == Tab::Benchmarks {
             self.bench_report = compute_bench_report(&self.root).ok();
         }
     }
