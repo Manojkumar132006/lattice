@@ -1,0 +1,119 @@
+# Connecting Lattice (`lt mcp`) to AI Coding Harnesses
+
+Running `lt mcp` inside your coding harness lets the agent call `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, `lt_workspace_snapshot`, and `lt_workspace_verify` natively — cutting prompt tokens and logging every real saving to `.lt/metrics.jsonl`.
+
+## 1. Prerequisites
+
+Install `lt` and initialize your repository once:
+
+```bash
+brew install Manojkumar132006/tap/lattice   # or: cargo install --path crates/lt-cli
+cd your-repo
+lt init
+lt ws create dev
+```
+
+Confirm `lt` is on your `PATH`:
+
+```bash
+which lt
+lt --version
+```
+
+---
+
+## 2. Configure Your Harness
+
+### Claude Code
+
+Either run the CLI command:
+
+```bash
+claude mcp add lattice -- lt mcp
+```
+
+Or commit a `.mcp.json` at the root of your repository:
+
+```json
+{
+  "mcpServers": {
+    "lattice": {
+      "command": "lt",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Cursor
+
+Add `.cursor/mcp.json` in your repository (or configure globally in Cursor Settings → MCP):
+
+```json
+{
+  "mcpServers": {
+    "lattice": {
+      "command": "lt",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Antigravity
+
+Open **MCP Servers** in Antigravity settings and add:
+
+```json
+{
+  "mcpServers": {
+    "lattice": {
+      "command": "lt",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+*(If your GUI does not inherit `/opt/homebrew/bin` in `PATH`, use the full path from `which lt`, e.g. `"/opt/homebrew/bin/lt"`.)*
+
+### OpenAI Codex CLI
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.lattice]
+command = "lt"
+args = ["mcp"]
+```
+
+---
+
+## 3. Tell Agents to Use Lattice First
+
+Even with MCP enabled, coding agents default to reading whole files unless instructed otherwise. Add this short snippet to your repo's `AGENTS.md` or `CLAUDE.md`:
+
+```markdown
+## Lattice Workflow
+- Call `lt_workspace_snapshot` before editing files in a workspace.
+- Prefer `lt_get_symbol_skeleton` and `lt_get_token_slice` over reading entire source files.
+- Call `lt_workspace_verify` to verify changes inside an isolated sandbox before promoting.
+```
+
+---
+
+## 4. Verify & Measure Token Savings
+
+After a few agent turns, run:
+
+```bash
+lt metrics
+```
+
+You should see exact `tiktoken o200k_base` token counts logged from `.lt/metrics.jsonl` (gitignored):
+
+```text
+Lattice MCP Session Metrics (12 calls | 18420 raw -> 3104 served tokens | 15316 saved, -83.1%)
+```
+
+*(Tip: `lt_get_symbol_skeleton` and `lt_get_token_slice` return compact reversible stubs `[lt:cached hash=...]` when called again on unchanged output. Pass `"refresh": true` whenever you need the full text re-emitted.)*

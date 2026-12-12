@@ -1,9 +1,0 @@
-[package]
-name = "lt-git"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-lt-core.workspace = true
-thiserror.workspace = true

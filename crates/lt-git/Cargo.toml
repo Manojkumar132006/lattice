@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 lt-core.workspace = true
 thiserror.workspace = true
+gix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
