@@ -2,7 +2,7 @@ name: Deploy Documentation Site
 
 on:
   push:
-    branches: [main]
+    branches: [docs]
     paths:
       - 'website/**'
       - 'docs/**'
