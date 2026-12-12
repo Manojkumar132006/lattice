@@ -142,21 +142,22 @@ lt bench
 Lattice dogfoods itself on this repository and measures real LLM BPE token savings (`tiktoken o200k_base`) on every push to `main` via [`.github/workflows/metrics.yml`](.github/workflows/metrics.yml). See [docs/benchmarks/README.md](docs/benchmarks/README.md) for methodology.
 
 <!-- LATTICE_METRICS_START -->
-Measured with `tiktoken o200k_base` across **33 files** (**218 symbols**):
+Measured with `tiktoken o200k_base` across **36 files** (**256 symbols**):
 
 | Crate / Group | Files | Symbols | Raw Tokens | Skeleton Tokens | Token Cut | Parse Time |
 |---|---:|---:|---:|---:|---:|---:|
-| `Formula` | 1 | 2 | 419 | 415 | **-1.0%** | 37.76 ms |
-| `lt-ast` | 7 | 34 | 11521 | 1930 | **-83.2%** | 104.59 ms |
-| `lt-cli` | 11 | 57 | 20727 | 2933 | **-85.8%** | 182.50 ms |
-| `lt-core` | 1 | 24 | 1762 | 1699 | **-3.6%** | 14.54 ms |
-| `lt-git` | 1 | 3 | 154 | 83 | **-46.1%** | 9.34 ms |
-| `lt-mcp` | 3 | 19 | 5121 | 816 | **-84.1%** | 46.64 ms |
-| `lt-sandbox` | 2 | 19 | 2673 | 1011 | **-62.2%** | 27.16 ms |
-| `lt-store` | 7 | 60 | 12522 | 3276 | **-73.8%** | 108.61 ms |
-| **Total** | **33** | **218** | **54899** | **12163** | **-77.8%** | **531.15 ms** |
+| `Formula` | 1 | 2 | 419 | 415 | **-1.0%** | 50.58 ms |
+| `lt-ast` | 7 | 34 | 11521 | 1930 | **-83.2%** | 144.02 ms |
+| `lt-cli` | 11 | 57 | 20727 | 2933 | **-85.8%** | 250.83 ms |
+| `lt-core` | 1 | 24 | 1762 | 1699 | **-3.6%** | 19.82 ms |
+| `lt-git` | 2 | 17 | 2587 | 921 | **-64.4%** | 36.96 ms |
+| `lt-mcp` | 3 | 21 | 6703 | 991 | **-85.2%** | 74.13 ms |
+| `lt-sandbox` | 2 | 19 | 2673 | 1011 | **-62.2%** | 37.63 ms |
+| `lt-server` | 2 | 22 | 2684 | 1153 | **-57.0%** | 38.10 ms |
+| `lt-store` | 7 | 60 | 12522 | 3276 | **-73.8%** | 151.57 ms |
+| **Total** | **36** | **256** | **61598** | **14329** | **-76.7%** | **803.63 ms** |
 
-**Stat Cache Snapshot:** cold `8.19 ms` → warm `2.85 ms` (**2.9x faster**)
+**Stat Cache Snapshot:** cold `13.97 ms` → warm `4.71 ms` (**3.0x faster**)
 <!-- LATTICE_METRICS_END -->
 
 ---
