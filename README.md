@@ -4,11 +4,20 @@
 
 <br />
 
+[![Docs](https://img.shields.io/badge/docs-manojkumarlakkala.me%2Flattice-0ea5e9.svg)](https://manojkumarlakkala.me/lattice/)
+[![Release](https://img.shields.io/github/v/release/Manojkumar132006/lattice?color=22c55e)](https://github.com/Manojkumar132006/lattice/releases/latest)
 [![CI](https://github.com/Manojkumar132006/lattice/actions/workflows/ci.yml/badge.svg)](https://github.com/Manojkumar132006/lattice/actions/workflows/ci.yml)
 [![Live Metrics](https://github.com/Manojkumar132006/lattice/actions/workflows/metrics.yml/badge.svg)](https://github.com/Manojkumar132006/lattice/actions/workflows/metrics.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-[How to Use](#how-to-use) · [Benchmarks](#benchmarks) · [Supported Languages](#supported-languages) · [Architecture](#architecture) · [Docs](#documentation)
+<p>
+  <a href="https://manojkumarlakkala.me/lattice/"><strong>Docs</strong></a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#how-to-use">How to Use</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#supported-languages">Languages</a> ·
+  <a href="#architecture">Architecture</a>
+</p>
 
 </div>
 
@@ -188,21 +197,24 @@ Declarative Tree-sitter symbol queries (`queries/<lang>/symbols.scm`) ship for 1
 | [`lt-core`](crates/lt-core) | Domain models (`TokenNode`, `Symbol`, `AgentWorkspace`, `Operation`, `PromotionGate`) |
 | [`lt-ast`](crates/lt-ast) | Tree-sitter parser, dual sig/body logic hashing, skeletons, slices, semantic diff/merge |
 | [`lt-store`](crates/lt-store) | SHA-256 CAS, hierarchical Merkle trees, Stat Cache, Operation Log, rebase & undo |
-| [`lt-git`](crates/lt-git) | `gix`-first co-located Git bridge (`refs/lattice/*`) |
-| [`lt-mcp`](crates/lt-mcp) | Prefix-stable MCP stdio server with `o200k_base` token telemetry |
+| [`lt-git`](crates/lt-git) | In-process `gix` Git engine (`refs/lattice/*`), `git` CLI fallback & PR briefs |
+| [`lt-mcp`](crates/lt-mcp) | Prefix-stable MCP stdio server (`lt_workspace_verify` + reversible KV stubs) |
 | [`lt-sandbox`](crates/lt-sandbox) | Ephemeral CoW verification sandboxes (`LocalCowBackend`, `OciSandboxBackend`) |
-| [`lt-cli`](crates/lt-cli) | The `lt` CLI binary |
+| [`lt-server`](crates/lt-server) | Self-hosted HTTP/SSE MCP server, cache isolation & WAL/Git Smart HTTP traits |
+| [`lt-cli`](crates/lt-cli) | The `lt` CLI binary & interactive `ratatui` TUI |
 
 ---
 
 ## Documentation
 
-- [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary
-- [docs/specs/0001-lattice-v1.md](docs/specs/0001-lattice-v1.md) — Lattice v1 specification
-- [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0013`)
-- [docs/mcp-setup.md](docs/mcp-setup.md) — Setup guide for Claude Code, Cursor, Antigravity & Codex
-- [docs/benchmarks/README.md](docs/benchmarks/README.md) — Benchmark & telemetry methodology
-- [docs/research/](docs/research/) — Research on Git internals, CoW sandboxes, and KV prefix caching
+Read the full documentation at **[manojkumarlakkala.me/lattice](https://manojkumarlakkala.me/lattice/)**.
+
+- **[MCP Setup Guide](docs/mcp-setup.md)** — Copy-paste configs for Claude Code, Cursor, Antigravity & Codex
+- **[Benchmarks & Telemetry](docs/benchmarks/README.md)** — `o200k_base` token-reduction methodology
+- **[Lattice v1 Spec](docs/specs/0001-lattice-v1.md)** — Core architecture and testing seams
+- **[Glossary](GLOSSARY.md)** — Canonical domain vocabulary
+- **[ADRs (`0001`–`0013`)](docs/adr/)** — Architecture Decision Records
+- **[Research Notes](docs/research/)** — Git internals, CoW sandboxes & KV prefix caching
 
 ---
 
