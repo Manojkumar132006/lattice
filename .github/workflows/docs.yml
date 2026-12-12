@@ -5,9 +5,6 @@ on:
     branches: [docs]
     paths:
       - 'website/**'
-      - 'docs/**'
-      - 'README.md'
-      - 'GLOSSARY.md'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -27,8 +24,18 @@ jobs:
       run:
         working-directory: website
     steps:
-      - name: Checkout
+      - name: Checkout website (docs branch)
         uses: actions/checkout@v4
+
+      - name: Checkout repository markdown (main branch)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: _content
+          sparse-checkout: |
+            README.md
+            GLOSSARY.md
+            docs
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,6 +48,8 @@ jobs:
         run: npm install --no-audit --no-fund
 
       - name: Build documentation site
+        env:
+          DOCS_SOURCE_ROOT: ../_content
         run: npm run build
 
       - name: Upload Pages artifact

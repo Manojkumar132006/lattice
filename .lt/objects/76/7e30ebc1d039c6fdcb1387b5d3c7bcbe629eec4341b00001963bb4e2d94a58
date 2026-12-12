@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "lattice": {
-      "command": "cargo",
-      "args": ["run", "--quiet", "-p", "lt-cli", "--", "mcp"]
-    }
-  }
-}

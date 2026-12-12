@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEBSITE_DIR = path.resolve(__dirname, '..');
-const REPO_ROOT = path.resolve(WEBSITE_DIR, '..');
+const REPO_ROOT = process.env.DOCS_SOURCE_ROOT
+  ? path.resolve(WEBSITE_DIR, process.env.DOCS_SOURCE_ROOT)
+  : path.resolve(WEBSITE_DIR, '..');
 const OUT_DIR = path.join(WEBSITE_DIR, 'src', 'generated');
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
