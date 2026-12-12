@@ -1,9 +1,8 @@
 <div align="center">
 
-# Lattice (`lt`)
+<img src="docs/assets/banner.jpg" alt="Lattice (lt) — The AI-native, Git-compatible Super VCS" width="100%" />
 
-**The AI-native, Git-compatible Super VCS.**  
-Cut LLM token usage with Tree-sitter skeletons, eliminate formatting diff noise, and run concurrent coding agents in isolated workspaces with verified promotion gates.
+<br />
 
 [![CI](https://github.com/Manojkumar132006/lattice/actions/workflows/ci.yml/badge.svg)](https://github.com/Manojkumar132006/lattice/actions/workflows/ci.yml)
 [![Live Metrics](https://github.com/Manojkumar132006/lattice/actions/workflows/metrics.yml/badge.svg)](https://github.com/Manojkumar132006/lattice/actions/workflows/metrics.yml)
