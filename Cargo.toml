@@ -50,6 +50,7 @@ tree-sitter-c-sharp = "0.23"
 tree-sitter-ruby = "0.23"
 streaming-iterator = "0.1"
 tiktoken-rs = "0.6"
+gix = { version = "0.70", default-features = false }
 
 [profile.release]
 strip = true
