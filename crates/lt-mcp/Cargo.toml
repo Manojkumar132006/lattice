@@ -8,6 +8,7 @@ license.workspace = true
 lt-core.workspace = true
 lt-store.workspace = true
 lt-ast.workspace = true
+lt-sandbox.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

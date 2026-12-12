@@ -62,7 +62,8 @@ pub fn big_unrelated() -> i32 {
             "lt_workspace_snapshot",
             "lt_get_symbol_skeleton",
             "lt_get_token_slice",
-            "lt_semantic_diff"
+            "lt_semantic_diff",
+            "lt_workspace_verify"
         ]
     );
 
@@ -123,7 +124,77 @@ pub fn big_unrelated() -> i32 {
         .to_string();
     assert!(snap_text.contains("Snapshot recorded for workspace 'mcp-agent'"));
 
-    // Telemetry log should have recorded 3 events in .lt/metrics.jsonl
+    // 6. Reversible stub on repeat unchanged skeleton call + refresh=true re-emits full body
+    let skel_updated = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(6)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_symbol_skeleton",
+                "arguments": { "file_path": "src/lib.rs" }
+            })),
+        })
+        .unwrap();
+    let skel_updated_text = skel_updated.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(skel_updated_text.contains("pub fn target_fn"));
+
+    let skel_stub = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(7)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_symbol_skeleton",
+                "arguments": { "file_path": "src/lib.rs" }
+            })),
+        })
+        .unwrap();
+    let skel_stub_text = skel_stub.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(skel_stub_text.contains("[lt:cached hash="));
+
+    let skel_refresh = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(8)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_symbol_skeleton",
+                "arguments": { "file_path": "src/lib.rs", "refresh": true }
+            })),
+        })
+        .unwrap();
+    let skel_refresh_text = skel_refresh.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(skel_refresh_text.contains("pub fn target_fn"));
+
+    // 7. tools/call -> lt_workspace_verify
+    let verify_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(9)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_workspace_verify",
+                "arguments": { "workspace_id": "mcp-agent", "command": "grep -q target_fn src/lib.rs" }
+            })),
+        })
+        .unwrap();
+    let verify_text = verify_resp.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(verify_text.contains("PromotionGate PASSED"));
+
+    // Telemetry log should have recorded 7 events in .lt/metrics.jsonl
     let metrics_raw = fs::read_to_string(repo.join(".lt/metrics.jsonl")).unwrap();
-    assert_eq!(metrics_raw.lines().count(), 3);
+    assert_eq!(metrics_raw.lines().count(), 7);
 }
