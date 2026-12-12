@@ -35,7 +35,9 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/lt dist/
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/
+          for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
+            if [ -f "$f" ]; then cp "$f" dist/; fi
+          done
           tar -czf lattice-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .
 
       - name: Upload artifact
