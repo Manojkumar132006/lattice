@@ -307,7 +307,7 @@ export default function App() {
                 navigate('/');
               }}
             >
-              <img src="./lattice-mark.svg" alt="Lattice" width={22} height={22} style={{ borderRadius: 5 }} />
+              <img src="./lattice-logo.png" alt="Lattice" width={24} height={24} style={{ borderRadius: 5 }} />
               <span>Lattice</span>
               <span className="brand-badge">lt v0.1.0</span>
             </a>
