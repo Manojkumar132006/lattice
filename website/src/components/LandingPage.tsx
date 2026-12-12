@@ -25,9 +25,13 @@ function copyCommand(cmd: string) {
     .catch(() => toast.error('Could not copy command'));
 }
 
+const WINDOWS_INSTALL = 'irm https://raw.githubusercontent.com/Manojkumar132006/lattice/main/install.ps1 | iex';
+
 export function LandingPage({ benchmarks, onNavigate }: LandingPageProps) {
   const [mode, setMode] = useState<'skeleton' | 'raw'>('skeleton');
+  const [os, setOs] = useState<'macos' | 'windows' | 'linux'>('macos');
   const total = benchmarks.total;
+  const activeInstallCmd = os === 'windows' ? WINDOWS_INSTALL : HOMEBREW_INSTALL;
 
   return (
     <div style={{ maxWidth: 1040, margin: '0 auto', padding: '56px 24px 64px' }}>
@@ -79,7 +83,7 @@ export function LandingPage({ benchmarks, onNavigate }: LandingPageProps) {
             Run 10–100+ coding agents concurrently beside your existing <code>.git/</code> repository with
             formatting-immune AST hashing, semantic rebase, and ephemeral Copy-on-Write verification proofs.
           </p>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
             <button type="button" className="btn btn-primary" onClick={() => onNavigate('/guides/quickstart')}>
               Read the Quickstart <ArrowRight size={15} />
             </button>
@@ -87,10 +91,29 @@ export function LandingPage({ benchmarks, onNavigate }: LandingPageProps) {
               Explore Benchmarks
             </button>
           </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            {(
+              [
+                ['macos', 'macOS'],
+                ['windows', 'Windows'],
+                ['linux', 'Linux'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={os === key ? 'btn btn-primary' : 'btn btn-secondary'}
+                style={{ padding: '4px 10px', fontSize: 12 }}
+                onClick={() => setOs(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div>
-            <button type="button" className="install-chip" onClick={() => copyCommand(HOMEBREW_INSTALL)} title="Click to copy">
+            <button type="button" className="install-chip" onClick={() => copyCommand(activeInstallCmd)} title="Click to copy">
               <Terminal size={13} style={{ flexShrink: 0, color: 'var(--accent-text)' }} />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{HOMEBREW_INSTALL}</span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{activeInstallCmd}</span>
             </button>
           </div>
         </div>
