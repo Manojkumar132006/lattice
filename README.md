@@ -42,22 +42,24 @@ Git tracks raw text lines for humans. Coding agents think in **symbols, syntax t
 brew install Manojkumar132006/tap/lattice
 ```
 
-### From Source (Cargo — macOS, Linux & Windows)
+### Windows (PowerShell — Prebuilt Binary)
 
-Requires Rust 1.80+ (on Windows, also install [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload for Tree-sitter grammars):
+No Rust, Cargo, or Visual Studio Build Tools required:
+
+```powershell
+irm https://raw.githubusercontent.com/Manojkumar132006/lattice/main/install.ps1 | iex
+```
+
+*(Downloads `lt.exe` to `%LOCALAPPDATA%\lattice\bin` and adds it to your user `PATH`. If you use WSL2, you can also run `brew install Manojkumar132006/tap/lattice`.)*
+
+### From Source (Cargo)
+
+Requires Rust 1.80+ (on Windows, also install [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload):
 
 ```bash
 git clone https://github.com/Manojkumar132006/lattice.git
 cd lattice
 cargo install --path crates/lt-cli
-```
-
-### Windows (WSL2 — Fast Prebuilt Path)
-
-If you use WSL2, you can install the prebuilt binary via Homebrew:
-
-```bash
-brew install Manojkumar132006/tap/lattice
 ```
 
 Verify the `lt` binary is on your `PATH`:

@@ -20,6 +20,8 @@ jobs:
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +33,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p lt-cli
 
-      - name: Package tarball
+      - name: Package tarball (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/lt dist/
@@ -40,11 +44,22 @@ jobs:
           done
           tar -czf lattice-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .
 
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/lt.exe" "dist/"
+          foreach ($f in @("README.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
+            if (Test-Path $f) { Copy-Item $f "dist/" }
+          }
+          Compress-Archive -Path "dist/*" -DestinationPath "lattice-${{ github.ref_name }}-${{ matrix.target }}.zip" -Force
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lattice-${{ matrix.target }}
-          path: lattice-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          path: lattice-${{ github.ref_name }}-${{ matrix.target }}.*
 
   release:
     needs: build
@@ -58,7 +73,7 @@ jobs:
       - name: Generate SHA-256 checksums
         run: |
           cd artifacts
-          sha256sum *.tar.gz > checksums.txt
+          sha256sum *.tar.gz *.zip > checksums.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
