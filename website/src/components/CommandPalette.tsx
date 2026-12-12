@@ -4,7 +4,6 @@ import {
   BookOpen,
   Cpu,
   FileText,
-  FlaskConical,
   Gauge,
   Home,
   Layers,
@@ -110,12 +109,6 @@ export function CommandPalette({ open, onOpenChange, onNavigate, docs }: Command
                 <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <FileText size={14} /> Domain Glossary
                 </span>
-              </Command.Item>
-              <Command.Item onSelect={() => go('/prototypes/landing')}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <FlaskConical size={14} /> Landing Hero Prototypes (Picker)
-                </span>
-                <span className="chip chip-accent">proto</span>
               </Command.Item>
             </Command.Group>
 

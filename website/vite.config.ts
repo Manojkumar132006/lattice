@@ -13,7 +13,7 @@ export default defineConfig({
           charts: ['recharts'],
           motion: ['motion'],
           markdown: ['react-markdown', 'remark-gfm', 'rehype-raw', 'rehype-slug'],
-          shiki: ['shiki'],
+          shiki: ['shiki/core'],
         },
       },
     },

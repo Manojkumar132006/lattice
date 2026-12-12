@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { useTheme } from 'next-themes';
 import { Toaster } from 'sonner';
 import {
-  FlaskConical,
+  ChevronLeft,
+  ChevronRight,
   Github,
   Menu,
   Moon,
@@ -23,12 +24,35 @@ import {
   QuickstartGuide,
   WorkspacesGuide,
 } from './components/DocsPages';
-import { EditorialLanding, QuietLanding, TerminalLanding } from './components/LandingVariants';
-import { ProtoPicker } from './components/ProtoPicker';
+import { LandingPage } from './components/LandingPage';
 
 const docs = contentJson as DocsPayload;
 
-const VARIANT_LABELS = ['Quiet', 'Editorial', 'Terminal'];
+interface OrderedRoute {
+  route: string;
+  title: string;
+  section: string;
+}
+
+const ORDERED_ROUTES: OrderedRoute[] = [
+  { route: '/guides/quickstart', title: 'Installation & Quickstart', section: 'Guides' },
+  { route: '/guides/workspaces', title: 'Workspaces & Gates', section: 'Guides' },
+  { route: '/guides/mcp', title: 'MCP & Languages', section: 'Guides' },
+  { route: '/cli', title: 'CLI Reference', section: 'Reference' },
+  { route: '/benchmarks', title: 'Benchmarks', section: 'Reference' },
+  { route: '/architecture', title: 'Architecture & v1 Spec', section: 'Reference' },
+  { route: '/glossary', title: 'Domain Glossary', section: 'Reference' },
+  ...docs.adrs.map((adr) => ({
+    route: `/adr/${adr.slug}`,
+    title: `ADR ${adr.number}: ${adr.title.replace(/^ADR[\s-]?\d+[:\s—-]*/i, '')}`,
+    section: 'ADRs',
+  })),
+  ...docs.research.map((res) => ({
+    route: `/research/${res.slug}`,
+    title: res.title,
+    section: 'Research',
+  })),
+];
 
 function getHashRoute(): string {
   const raw = window.location.hash.replace(/^#/, '');
@@ -42,13 +66,6 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
-
-  // Prototype picker state (?v=1..3 persisted in query string)
-  const [variantIdx, setVariantIdx] = useState<number>(() => {
-    const requested = parseInt(new URLSearchParams(window.location.search).get('v') || '1', 10);
-    return requested >= 1 && requested <= VARIANT_LABELS.length ? requested - 1 : 0;
-  });
-  const [replayKey, setReplayKey] = useState(0);
 
   useEffect(() => {
     setMounted(true);
@@ -71,16 +88,7 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
-  const selectVariant = (idx: number) => {
-    setVariantIdx(idx);
-    setReplayKey((k) => k + 1);
-    const url = new URL(window.location.href);
-    url.searchParams.set('v', String(idx + 1));
-    window.history.replaceState(null, '', url);
-  };
-
   const isLanding = route === '/';
-  const isPrototype = route === '/prototypes/landing';
 
   const activeDoc = useMemo(() => {
     if (route === '/architecture') return docs.spec;
@@ -100,6 +108,38 @@ export default function App() {
     if (activeDoc) return activeDoc.headings.slice(0, 18);
     return [];
   }, [activeDoc]);
+
+  const [activeHeadingId, setActiveHeadingId] = useState<string>('');
+
+  useEffect(() => {
+    if (tocHeadings.length === 0) {
+      setActiveHeadingId('');
+      return;
+    }
+    const ids = tocHeadings.map((h) => h.id);
+    const elements = ids
+      .map((id) => document.getElementById(id))
+      .filter((el): el is HTMLElement => Boolean(el));
+    if (elements.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.filter((e) => e.isIntersecting);
+        if (visible.length > 0) {
+          setActiveHeadingId(visible[0].target.id);
+        }
+      },
+      { rootMargin: '-80px 0px -65% 0px', threshold: 0 }
+    );
+    elements.forEach((el) => observer.observe(el));
+    setActiveHeadingId(elements[0].id);
+    return () => observer.disconnect();
+  }, [route, tocHeadings]);
+
+  const orderedIndex = ORDERED_ROUTES.findIndex((r) => r.route === route);
+  const currentMeta = orderedIndex >= 0 ? ORDERED_ROUTES[orderedIndex] : null;
+  const prevRoute = orderedIndex > 0 ? ORDERED_ROUTES[orderedIndex - 1] : null;
+  const nextRoute = orderedIndex >= 0 && orderedIndex < ORDERED_ROUTES.length - 1 ? ORDERED_ROUTES[orderedIndex + 1] : null;
 
   const sidebarContent = (
     <nav aria-label="Documentation navigation">
@@ -204,20 +244,6 @@ export default function App() {
         ))}
       </div>
 
-      <div className="sidebar-group">
-        <div className="sidebar-group-title">Design Exploration</div>
-        <button
-          type="button"
-          className="sidebar-link"
-          data-active={route === '/prototypes/landing'}
-          onClick={() => navigate('/prototypes/landing')}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <FlaskConical size={13} style={{ color: 'var(--accent-text)' }} /> Hero Prototypes
-          </span>
-          <span className="sidebar-link-meta">3</span>
-        </button>
-      </div>
     </nav>
   );
 
@@ -315,14 +341,6 @@ export default function App() {
             >
               Architecture
             </button>
-            <button
-              type="button"
-              className="header-nav-btn"
-              data-active={isPrototype}
-              onClick={() => navigate('/prototypes/landing')}
-            >
-              Prototypes
-            </button>
           </nav>
 
           <div className="header-actions">
@@ -364,25 +382,10 @@ export default function App() {
         </>
       )}
 
-      {/* Isolated Prototype Route */}
-      {isPrototype ? (
-        <main style={{ minHeight: 'calc(100vh - 56px)', paddingBottom: 96 }}>
-          <div key={`${variantIdx}-${replayKey}`}>
-            {variantIdx === 0 && <QuietLanding benchmarks={docs.benchmarks} onNavigate={navigate} />}
-            {variantIdx === 1 && <EditorialLanding benchmarks={docs.benchmarks} onNavigate={navigate} />}
-            {variantIdx === 2 && <TerminalLanding benchmarks={docs.benchmarks} onNavigate={navigate} />}
-          </div>
-          <ProtoPicker
-            variants={VARIANT_LABELS}
-            activeIndex={variantIdx}
-            onSelect={selectVariant}
-            onReplay={() => setReplayKey((k) => k + 1)}
-          />
-        </main>
-      ) : isLanding ? (
+      {isLanding ? (
         <main>
-          <QuietLanding benchmarks={docs.benchmarks} onNavigate={navigate} />
-          <section style={{ maxWidth: 960, margin: '0 auto', padding: '12px 20px 72px' }}>
+          <LandingPage benchmarks={docs.benchmarks} onNavigate={navigate} />
+          <section style={{ maxWidth: 1040, margin: '0 auto', padding: '0 24px 72px' }}>
             <BenchmarkCharts data={docs.benchmarks} />
           </section>
         </main>
@@ -390,7 +393,42 @@ export default function App() {
         <div className={`docs-shell ${tocHeadings.length === 0 ? 'no-toc' : ''}`}>
           <aside className="docs-sidebar">{sidebarContent}</aside>
           <main className="docs-main">
-            <article className="docs-article">{renderMainContent()}</article>
+            <article className="docs-article">
+              {currentMeta && (
+                <nav className="doc-breadcrumb" aria-label="Breadcrumb">
+                  <button type="button" onClick={() => navigate('/')}>Docs</button>
+                  <span>/</span>
+                  <span>{currentMeta.section}</span>
+                  <span>/</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>{currentMeta.title}</span>
+                </nav>
+              )}
+              {renderMainContent()}
+              {(prevRoute || nextRoute) && (
+                <nav className="doc-pager" aria-label="Page pagination">
+                  {prevRoute ? (
+                    <button type="button" className="doc-pager-btn" onClick={() => navigate(prevRoute.route)}>
+                      <span className="doc-pager-label">
+                        <ChevronLeft size={13} /> Previous
+                      </span>
+                      <span className="doc-pager-title">{prevRoute.title}</span>
+                    </button>
+                  ) : (
+                    <div />
+                  )}
+                  {nextRoute ? (
+                    <button type="button" className="doc-pager-btn next" onClick={() => navigate(nextRoute.route)}>
+                      <span className="doc-pager-label">
+                        Next <ChevronRight size={13} />
+                      </span>
+                      <span className="doc-pager-title">{nextRoute.title}</span>
+                    </button>
+                  ) : (
+                    <div />
+                  )}
+                </nav>
+              )}
+            </article>
           </main>
           {tocHeadings.length > 0 && (
             <aside className="docs-toc" aria-label="On this page">
@@ -400,8 +438,10 @@ export default function App() {
                   key={`${h.id}-${h.level}`}
                   href={`#${h.id}`}
                   className={`toc-link level-${h.level}`}
+                  data-active={activeHeadingId === h.id ? 'true' : undefined}
                   onClick={(e) => {
                     e.preventDefault();
+                    setActiveHeadingId(h.id);
                     const el = document.getElementById(h.id);
                     if (el) {
                       const top = el.getBoundingClientRect().top + window.scrollY - 76;
@@ -443,9 +483,6 @@ export default function App() {
             </a>
             <a href="#/architecture" onClick={(e) => { e.preventDefault(); navigate('/architecture'); }}>
               Spec
-            </a>
-            <a href="#/prototypes/landing" onClick={(e) => { e.preventDefault(); navigate('/prototypes/landing'); }}>
-              Hero Prototypes
             </a>
             <a href={REPO_URL} target="_blank" rel="noreferrer">
               GitHub
