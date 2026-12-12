@@ -5,6 +5,8 @@ This repository contains **Lattice**, an AI-native, Git-compatible Super VCS.
 ## Agent Workflow Rules
 
 - **Snapshot Before Edits:** Before making code edits inside an **Agent Workspace**, call the `lt_workspace_snapshot` MCP tool (or run `lt ws snapshot <workspace-id>`) so your baseline state is recorded in the **Operation Log**.
+- **Skeleton/Slice First:** Prefer `lt_get_symbol_skeleton` and `lt_get_token_slice` (or `lt skeleton <file>`) over reading entire source files.
+- **No Direct Push to `main`:** Always work on a feature branch and open a PR — `main` triggers releases.
 - **Tests in Separate Files:** Keep implementation files focused; place unit and integration tests in `crates/<crate>/tests/`.
 
 ## Agent skills

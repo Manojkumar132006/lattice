@@ -111,7 +111,9 @@ lt ws promote auth-refactor --to main
 
 ### 6. Connect your AI harness via MCP
 
-Lattice ships a prefix-cache-aware Model Context Protocol server (`lt mcp`) exposing `lt_workspace_snapshot`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, and `lt_semantic_diff`.
+Lattice ships a prefix-cache-aware Model Context Protocol server (`lt mcp`) exposing `lt_workspace_snapshot`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, and `lt_workspace_verify`.
+
+See **[docs/mcp-setup.md](docs/mcp-setup.md)** for copy-paste configs for **Claude Code**, **Cursor**, **Antigravity**, and **Codex**.
 
 Add `.mcp.json` at your repository root (already included in this repo):
 
@@ -198,6 +200,7 @@ Declarative Tree-sitter symbol queries (`queries/<lang>/symbols.scm`) ship for 1
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary
 - [docs/specs/0001-lattice-v1.md](docs/specs/0001-lattice-v1.md) — Lattice v1 specification
 - [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0013`)
+- [docs/mcp-setup.md](docs/mcp-setup.md) — Setup guide for Claude Code, Cursor, Antigravity & Codex
 - [docs/benchmarks/README.md](docs/benchmarks/README.md) — Benchmark & telemetry methodology
 - [docs/research/](docs/research/) — Research on Git internals, CoW sandboxes, and KV prefix caching
 
