@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use lt_cli::{bench, tui};
+use lt_cli::{bench, install, tui};
 use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
 use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
@@ -80,6 +80,30 @@ enum Commands {
     },
     /// Start the Model Context Protocol (MCP) server for AI agents
     Mcp,
+    /// Install Lattice MCP configuration for an AI coding agent harness
+    Install {
+        /// Target agent harness (claude, cursor, antigravity, codex, vscode, gemini, windsurf, all)
+        #[arg(long)]
+        agent: String,
+        /// Write to the user-global harness config instead of repo-local config
+        #[arg(long)]
+        global: bool,
+        /// Override the target config file path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Command or binary path to register for `lt`
+        #[arg(long, default_value = "lt")]
+        bin: String,
+        /// Also install the opt-in PreToolUse hook to steer raw reads/grep toward `lt`
+        #[arg(long)]
+        with_hook: bool,
+        /// Preview changes without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Benchmark real o200k_base BPE token savings and Stat Cache latency on this repository
     Bench {
         /// Output machine-readable JSON instead of a Markdown table
@@ -590,6 +614,28 @@ async fn main() -> anyhow::Result<()> {
         Commands::Mcp => {
             let server = McpServer::new();
             server.run_stdio().await?;
+        }
+        Commands::Install {
+            agent,
+            global,
+            path,
+            bin,
+            with_hook,
+            dry_run,
+            json,
+        } => {
+            let root = std::fs::canonicalize(".")?;
+            install::run_install(
+                &root,
+                &agent,
+                global,
+                path.as_deref(),
+                &bin,
+                with_hook,
+                dry_run,
+                json,
+            )
+            .map_err(anyhow::Error::msg)?;
         }
         Commands::Bench {
             json,

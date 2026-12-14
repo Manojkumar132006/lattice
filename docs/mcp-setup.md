@@ -24,6 +24,16 @@ lt --version
 
 ## 2. Configure Your Harness
 
+The fastest way to register `lt mcp` (and optionally the `PreToolUse` hook) is:
+
+```bash
+lt install --agent claude --with-hook   # or: cursor, antigravity, codex, vscode, gemini, windsurf, all
+```
+
+*(Supports `--global` for user-level configs, `--bin <path>` for GUI PATH overrides, `--path <file>`, and `--dry-run`.)*
+
+Or configure manually:
+
 ### Claude Code
 
 Either run the CLI command:
