@@ -1,14 +1,21 @@
 use crate::cas::StoreError;
+use crate::codec::{
+    read_header, read_len, read_str, read_u32, read_u64, read_u8, write_len, write_str, write_u32,
+    write_u64, write_u8,
+};
 use lt_ast::{detect_language, AstEngine, ExtractedSymbolInfo};
-use lt_core::{Language, ObjectHash, Symbol};
+use lt_core::{AstLogicHash, Language, ObjectHash, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const INDEX_FILE_NAME: &str = "symbol_index.json";
+const INDEX_BIN_FILE_NAME: &str = "symbol_index.bin";
+const INDEX_JSON_FILE_NAME: &str = "symbol_index.json";
+const INDEX_MAGIC: &[u8; 4] = b"LTSI";
+const INDEX_VERSION: u32 = 1;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 
@@ -61,7 +68,7 @@ struct IndexedFileRecord {
     symbol_ids: Vec<String>,
 }
 
-/// Persistent symbol, call-edge, and BM25 lexical index stored under `.lt/symbol_index.json`.
+/// Persistent symbol, call-edge, and BM25 lexical index stored under `.lt/symbol_index.bin`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SymbolIndex {
     files: BTreeMap<String, IndexedFileRecord>,
@@ -83,10 +90,15 @@ pub struct SymbolIndex {
 
 impl SymbolIndex {
     pub fn load(lt_root: &Path) -> Self {
-        let path = lt_root.join(INDEX_FILE_NAME);
-        let mut idx: Self = fs::read(&path)
+        let bin_path = lt_root.join(INDEX_BIN_FILE_NAME);
+        let json_path = lt_root.join(INDEX_JSON_FILE_NAME);
+        let mut idx: Self = Self::read_bin(&bin_path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .or_else(|| {
+                fs::read(&json_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
             .unwrap_or_default();
         idx.rebuild_derived_indices();
         idx
@@ -128,19 +140,178 @@ impl SymbolIndex {
     }
 
     pub fn exists_on_disk(lt_root: &Path) -> bool {
-        lt_root.join(INDEX_FILE_NAME).exists()
+        Self::bin_exists_on_disk(lt_root) || lt_root.join(INDEX_JSON_FILE_NAME).exists()
+    }
+
+    pub fn bin_exists_on_disk(lt_root: &Path) -> bool {
+        lt_root.join(INDEX_BIN_FILE_NAME).exists()
     }
 
     pub fn save(&self, lt_root: &Path) -> Result<(), StoreError> {
         let mut temp = NamedTempFile::new_in(lt_root)?;
         {
-            let mut writer = std::io::BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer(&mut writer, self)?;
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            self.write_bin(&mut writer)?;
             writer.flush()?;
         }
-        temp.persist(lt_root.join(INDEX_FILE_NAME))
+        temp.persist(lt_root.join(INDEX_BIN_FILE_NAME))
             .map_err(|e| StoreError::Io(e.error))?;
         Ok(())
+    }
+
+    fn write_bin(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(INDEX_MAGIC)?;
+        write_u32(w, INDEX_VERSION)?;
+
+        // 1. files
+        write_len(w, self.files.len())?;
+        for (path, rec) in &self.files {
+            write_str(w, path)?;
+            write_str(w, rec.content_hash.as_str())?;
+            write_u8(w, language_to_u8(rec.language))?;
+            write_len(w, rec.symbol_ids.len())?;
+            for id in &rec.symbol_ids {
+                write_str(w, id)?;
+            }
+        }
+
+        // 2. symbols
+        write_len(w, self.symbols.len())?;
+        for (id, entry) in &self.symbols {
+            write_str(w, id)?;
+            write_symbol(w, &entry.symbol)?;
+            write_u8(w, language_to_u8(entry.language))?;
+            write_u64(w, entry.start_line as u64)?;
+            write_u64(w, entry.end_line as u64)?;
+        }
+
+        // 3. edges_by_caller
+        write_len(w, self.edges_by_caller.len())?;
+        for (caller_id, edges) in &self.edges_by_caller {
+            write_str(w, caller_id)?;
+            write_len(w, edges.len())?;
+            for edge in edges {
+                write_str(w, &edge.caller_id)?;
+                write_str(w, &edge.caller_name)?;
+                write_str(w, &edge.caller_file)?;
+                write_str(w, &edge.callee_name)?;
+            }
+        }
+
+        // 4. doc_terms
+        write_len(w, self.doc_terms.len())?;
+        for (sym_id, tf_map) in &self.doc_terms {
+            write_str(w, sym_id)?;
+            write_len(w, tf_map.len())?;
+            for (term, &tf) in tf_map {
+                write_str(w, term)?;
+                write_u32(w, tf)?;
+            }
+        }
+
+        // 5. last_update
+        write_u64(w, self.last_update.reindexed_files as u64)?;
+        write_u64(w, self.last_update.skipped_files as u64)?;
+        write_u64(w, self.last_update.removed_files as u64)?;
+
+        Ok(())
+    }
+
+    fn read_bin(path: &Path) -> io::Result<Self> {
+        let file = fs::File::open(path)?;
+        let mut r = BufReader::new(file);
+        read_header(&mut r, INDEX_MAGIC, INDEX_VERSION)?;
+
+        // 1. files
+        let files_len = read_len(&mut r)?;
+        let mut files = BTreeMap::new();
+        for _ in 0..files_len {
+            let file_path = read_str(&mut r)?;
+            let content_hash = ObjectHash(read_str(&mut r)?);
+            let language = u8_to_language(read_u8(&mut r)?)?;
+            let ids_len = read_len(&mut r)?;
+            let mut symbol_ids = Vec::with_capacity(ids_len);
+            for _ in 0..ids_len {
+                symbol_ids.push(read_str(&mut r)?);
+            }
+            files.insert(
+                file_path,
+                IndexedFileRecord {
+                    content_hash,
+                    language,
+                    symbol_ids,
+                },
+            );
+        }
+
+        // 2. symbols
+        let syms_len = read_len(&mut r)?;
+        let mut symbols = BTreeMap::new();
+        for _ in 0..syms_len {
+            let id = read_str(&mut r)?;
+            let symbol = read_symbol(&mut r)?;
+            let language = u8_to_language(read_u8(&mut r)?)?;
+            let start_line = read_u64(&mut r)? as usize;
+            let end_line = read_u64(&mut r)? as usize;
+            symbols.insert(
+                id,
+                IndexedSymbol {
+                    symbol,
+                    language,
+                    start_line,
+                    end_line,
+                },
+            );
+        }
+
+        // 3. edges_by_caller
+        let callers_len = read_len(&mut r)?;
+        let mut edges_by_caller = BTreeMap::new();
+        for _ in 0..callers_len {
+            let caller_id = read_str(&mut r)?;
+            let edges_len = read_len(&mut r)?;
+            let mut edges = Vec::with_capacity(edges_len);
+            for _ in 0..edges_len {
+                edges.push(CallEdge {
+                    caller_id: read_str(&mut r)?,
+                    caller_name: read_str(&mut r)?,
+                    caller_file: read_str(&mut r)?,
+                    callee_name: read_str(&mut r)?,
+                });
+            }
+            edges_by_caller.insert(caller_id, edges);
+        }
+
+        // 4. doc_terms
+        let docs_len = read_len(&mut r)?;
+        let mut doc_terms = BTreeMap::new();
+        for _ in 0..docs_len {
+            let sym_id = read_str(&mut r)?;
+            let tf_len = read_len(&mut r)?;
+            let mut tf_map = BTreeMap::new();
+            for _ in 0..tf_len {
+                let term = read_str(&mut r)?;
+                let tf = read_u32(&mut r)?;
+                tf_map.insert(term, tf);
+            }
+            doc_terms.insert(sym_id, tf_map);
+        }
+
+        // 5. last_update
+        let last_update = IndexUpdateStats {
+            reindexed_files: read_u64(&mut r)? as usize,
+            skipped_files: read_u64(&mut r)? as usize,
+            removed_files: read_u64(&mut r)? as usize,
+        };
+
+        Ok(Self {
+            files,
+            symbols,
+            edges_by_caller,
+            doc_terms,
+            last_update,
+            ..Self::default()
+        })
     }
 
     /// Returns `true` if `file_path` is already indexed with `content_hash`.
@@ -488,4 +659,101 @@ fn split_camel_case(word: &str) -> Vec<&str> {
     }
     parts.push(&word[start..]);
     parts
+}
+
+fn language_to_u8(lang: Language) -> u8 {
+    match lang {
+        Language::Rust => 0,
+        Language::TypeScript => 1,
+        Language::JavaScript => 2,
+        Language::Python => 3,
+        Language::Go => 4,
+        Language::Java => 5,
+        Language::C => 6,
+        Language::Cpp => 7,
+        Language::CSharp => 8,
+        Language::Ruby => 9,
+    }
+}
+
+fn u8_to_language(v: u8) -> io::Result<Language> {
+    match v {
+        0 => Ok(Language::Rust),
+        1 => Ok(Language::TypeScript),
+        2 => Ok(Language::JavaScript),
+        3 => Ok(Language::Python),
+        4 => Ok(Language::Go),
+        5 => Ok(Language::Java),
+        6 => Ok(Language::C),
+        7 => Ok(Language::Cpp),
+        8 => Ok(Language::CSharp),
+        9 => Ok(Language::Ruby),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid language tag",
+        )),
+    }
+}
+
+fn symbol_kind_to_u8(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Function => 0,
+        SymbolKind::Method => 1,
+        SymbolKind::Class => 2,
+        SymbolKind::Struct => 3,
+        SymbolKind::Trait => 4,
+        SymbolKind::Interface => 5,
+        SymbolKind::Enum => 6,
+        SymbolKind::Module => 7,
+        SymbolKind::Constant => 8,
+    }
+}
+
+fn u8_to_symbol_kind(v: u8) -> io::Result<SymbolKind> {
+    match v {
+        0 => Ok(SymbolKind::Function),
+        1 => Ok(SymbolKind::Method),
+        2 => Ok(SymbolKind::Class),
+        3 => Ok(SymbolKind::Struct),
+        4 => Ok(SymbolKind::Trait),
+        5 => Ok(SymbolKind::Interface),
+        6 => Ok(SymbolKind::Enum),
+        7 => Ok(SymbolKind::Module),
+        8 => Ok(SymbolKind::Constant),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid symbol kind tag",
+        )),
+    }
+}
+
+fn write_symbol(w: &mut impl Write, sym: &Symbol) -> io::Result<()> {
+    write_str(w, &sym.id)?;
+    write_str(w, &sym.name)?;
+    write_u8(w, symbol_kind_to_u8(sym.kind))?;
+    write_str(w, &sym.file_path)?;
+    write_u64(w, sym.start_byte as u64)?;
+    write_u64(w, sym.end_byte as u64)?;
+    write_str(w, &sym.signature)?;
+    write_str(w, &sym.sig_hash.0)?;
+    write_str(w, &sym.body_hash.0)?;
+    write_str(w, &sym.logic_hash.0)?;
+    write_u8(w, u8::from(sym.is_exported))?;
+    Ok(())
+}
+
+fn read_symbol(r: &mut impl Read) -> io::Result<Symbol> {
+    Ok(Symbol {
+        id: read_str(r)?,
+        name: read_str(r)?,
+        kind: u8_to_symbol_kind(read_u8(r)?)?,
+        file_path: read_str(r)?,
+        start_byte: read_u64(r)? as usize,
+        end_byte: read_u64(r)? as usize,
+        signature: read_str(r)?,
+        sig_hash: AstLogicHash(read_str(r)?),
+        body_hash: AstLogicHash(read_str(r)?),
+        logic_hash: AstLogicHash(read_str(r)?),
+        is_exported: read_u8(r)? != 0,
+    })
 }

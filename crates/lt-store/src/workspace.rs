@@ -1,4 +1,8 @@
 use crate::cas::{ObjectStore, StoreError};
+use crate::codec::{
+    read_header, read_i128, read_len, read_str, read_u64, write_i128, write_len, write_str,
+    write_u32, write_u64,
+};
 use crate::index::{
     CallEdge, IndexStats, IndexUpdateStats, IndexedSymbol, SymbolIndex, SymbolSearchHit,
 };
@@ -7,7 +11,7 @@ use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, PromotionGat
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +19,10 @@ use tempfile::NamedTempFile;
 
 const IGNORED_DIRS: &[&str] = &[".git", ".lt", "target", "node_modules"];
 const MAX_CAS_RETRIES: usize = 32;
+const STAT_CACHE_BIN_FILE: &str = "stat_cache.bin";
+const STAT_CACHE_JSON_FILE: &str = "stat_cache.json";
+const STAT_CACHE_MAGIC: &[u8; 4] = b"LTSC";
+const STAT_CACHE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StatEntry {
@@ -101,12 +109,62 @@ impl WorkspaceStore {
     }
 
     fn stat_cache_path(&self) -> PathBuf {
-        self.lt_root.join("stat_cache.json")
+        self.lt_root.join(STAT_CACHE_BIN_FILE)
+    }
+
+    fn legacy_stat_cache_path(&self) -> PathBuf {
+        self.lt_root.join(STAT_CACHE_JSON_FILE)
+    }
+
+    fn read_stat_cache_bin(path: &Path) -> Option<StatCache> {
+        let file = fs::File::open(path).ok()?;
+        let mut reader = BufReader::new(file);
+        read_header(&mut reader, STAT_CACHE_MAGIC, STAT_CACHE_VERSION).ok()?;
+        let count = read_len(&mut reader).ok()?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            let rel = read_str(&mut reader).ok()?;
+            let size = read_u64(&mut reader).ok()?;
+            let mtime_ns = read_i128(&mut reader).ok()?;
+            let inode = read_u64(&mut reader).ok()?;
+            let hash = ObjectHash(read_str(&mut reader).ok()?);
+            entries.insert(
+                rel,
+                StatEntry {
+                    size,
+                    mtime_ns,
+                    inode,
+                    hash,
+                },
+            );
+        }
+        Some(StatCache { entries })
+    }
+
+    fn write_stat_cache_bin(path: &Path, lt_root: &Path, cache: &StatCache) -> Result<(), StoreError> {
+        let mut temp = NamedTempFile::new_in(lt_root)?;
+        {
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            writer.write_all(STAT_CACHE_MAGIC)?;
+            write_u32(&mut writer, STAT_CACHE_VERSION)?;
+            write_len(&mut writer, cache.entries.len())?;
+            for (rel, entry) in &cache.entries {
+                write_str(&mut writer, rel)?;
+                write_u64(&mut writer, entry.size)?;
+                write_i128(&mut writer, entry.mtime_ns)?;
+                write_u64(&mut writer, entry.inode)?;
+                write_str(&mut writer, entry.hash.as_str())?;
+            }
+            writer.flush()?;
+        }
+        temp.persist(path).map_err(|e| StoreError::Io(e.error))?;
+        Ok(())
     }
 
     fn load_stat_cache(&self) -> StatCache {
-        let path = self.stat_cache_path();
-        if !path.exists() {
+        let bin_path = self.stat_cache_path();
+        let json_path = self.legacy_stat_cache_path();
+        if !bin_path.exists() && !json_path.exists() {
             return StatCache::default();
         }
         if let Ok(guard) = self.cached_stat_cache.lock() {
@@ -114,21 +172,21 @@ impl WorkspaceStore {
                 return cached.clone();
             }
         }
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let loaded = Self::read_stat_cache_bin(&bin_path)
+            .or_else(|| {
+                fs::read(&json_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.cached_stat_cache.lock() {
+            *guard = Some(loaded.clone());
+        }
+        loaded
     }
 
     fn save_stat_cache(&self, cache: &StatCache) -> Result<(), StoreError> {
-        let mut temp = NamedTempFile::new_in(&self.lt_root)?;
-        {
-            let mut writer = std::io::BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer(&mut writer, cache)?;
-            writer.flush()?;
-        }
-        temp.persist(self.stat_cache_path())
-            .map_err(|e| StoreError::Io(e.error))?;
+        Self::write_stat_cache_bin(&self.stat_cache_path(), &self.lt_root, cache)?;
         if let Ok(mut guard) = self.cached_stat_cache.lock() {
             *guard = Some(cache.clone());
         }
@@ -187,7 +245,9 @@ impl WorkspaceStore {
             &mut next_cache,
             &mut fresh_sources,
         )?;
-        self.save_stat_cache(&next_cache)?;
+        if next_cache.entries != prev_cache.entries || !self.stat_cache_path().exists() {
+            self.save_stat_cache(&next_cache)?;
+        }
         self.update_symbol_index(&prev_cache, &next_cache, &fresh_sources)?;
         Ok(root_hash)
     }
@@ -199,14 +259,15 @@ impl WorkspaceStore {
         fresh_sources: &BTreeMap<String, Vec<u8>>,
     ) -> Result<(), StoreError> {
         let index_exists = SymbolIndex::exists_on_disk(&self.lt_root);
+        let bin_exists = SymbolIndex::bin_exists_on_disk(&self.lt_root);
         let no_deletions = prev_cache.entries.len() == next_cache.entries.len()
             && prev_cache
                 .entries
                 .keys()
                 .all(|k| next_cache.entries.contains_key(k));
 
-        // Fast path: index exists, no files were re-read, and no files were removed/added.
-        if index_exists && fresh_sources.is_empty() && no_deletions {
+        // Fast path: binary index exists, no files were re-read, and no files were removed/added.
+        if bin_exists && fresh_sources.is_empty() && no_deletions {
             let skipped_files = next_cache
                 .entries
                 .keys()
@@ -223,15 +284,18 @@ impl WorkspaceStore {
             return Ok(());
         }
 
-        let mut index = if index_exists {
-            self.cached_index
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .unwrap_or_else(|| SymbolIndex::load(&self.lt_root))
-        } else {
-            SymbolIndex::default()
-        };
+        let mut index = self
+            .cached_index
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| {
+                if index_exists {
+                    SymbolIndex::load(&self.lt_root)
+                } else {
+                    SymbolIndex::default()
+                }
+            });
         let mut removed_files = 0usize;
         for path in index.indexed_file_paths() {
             if !next_cache.entries.contains_key(&path) && index.remove_file(&path) {
@@ -271,7 +335,7 @@ impl WorkspaceStore {
             *guard = Some(stats);
         }
 
-        if reindexed_files > 0 || removed_files > 0 || !index_exists {
+        if reindexed_files > 0 || removed_files > 0 || !bin_exists {
             index.save(&self.lt_root)?;
         }
         if let Ok(mut guard) = self.cached_index.lock() {
@@ -280,9 +344,21 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    fn with_cached_index<T>(&self, f: impl FnOnce(&SymbolIndex) -> T) -> Result<T, StoreError> {
+        let mut guard = self
+            .cached_index
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("cached_index lock poisoned")))?;
+        if guard.is_none() {
+            *guard = Some(SymbolIndex::load(&self.lt_root));
+        }
+        let index = guard.as_ref().expect("cached_index populated above");
+        Ok(f(index))
+    }
+
     /// Returns statistics for the persisted symbol, edge, and BM25 lexical index.
     pub fn index_stats(&self) -> Result<IndexStats, StoreError> {
-        let mut stats = SymbolIndex::load(&self.lt_root).stats();
+        let mut stats = self.with_cached_index(SymbolIndex::stats)?;
         if let Ok(guard) = self.last_index_update.lock() {
             if let Some(last) = guard.as_ref() {
                 stats.last_update = last.clone();
@@ -293,12 +369,12 @@ impl WorkspaceStore {
 
     /// Returns all indexed symbols for `file_path` without re-parsing the repo.
     pub fn get_file_symbols(&self, file_path: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
-        Ok(SymbolIndex::load(&self.lt_root).get_file_symbols(file_path))
+        self.with_cached_index(|idx| idx.get_file_symbols(file_path))
     }
 
     /// Returns all indexed symbols whose exact name matches `name`.
     pub fn find_symbols_by_name(&self, name: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
-        Ok(SymbolIndex::load(&self.lt_root).find_symbols_by_name(name))
+        self.with_cached_index(|idx| idx.find_symbols_by_name(name))
     }
 
     /// Runs a BM25 lexical query over the persisted symbol index without re-parsing the repo.
@@ -307,17 +383,17 @@ impl WorkspaceStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SymbolSearchHit>, StoreError> {
-        Ok(SymbolIndex::load(&self.lt_root).search_symbols(query, limit))
+        self.with_cached_index(|idx| idx.search_symbols(query, limit))
     }
 
     /// Returns all persisted call/reference edges targeting `symbol_name`.
     pub fn find_callers(&self, symbol_name: &str) -> Result<Vec<CallEdge>, StoreError> {
-        Ok(SymbolIndex::load(&self.lt_root).find_callers(symbol_name))
+        self.with_cached_index(|idx| idx.find_callers(symbol_name))
     }
 
     /// Returns all persisted call/reference edges originating from `symbol_id`.
     pub fn find_callees(&self, symbol_id: &str) -> Result<Vec<CallEdge>, StoreError> {
-        Ok(SymbolIndex::load(&self.lt_root).find_callees(symbol_id))
+        self.with_cached_index(|idx| idx.find_callees(symbol_id))
     }
 
     fn build_dir_tree(
