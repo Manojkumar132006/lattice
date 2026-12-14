@@ -8,6 +8,7 @@ pub use slice::extract_token_slice;
 
 use lt_core::{AstLogicHash, Language, Symbol, SymbolKind, SymbolSkeleton};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{Language as TsLanguage, Node, Parser, Query, QueryCursor, Tree};
@@ -116,6 +117,15 @@ pub fn detect_language(path: &str) -> Option<Language> {
         "rb" => Some(Language::Ruby),
         _ => None,
     }
+}
+
+/// Symbol plus 1-based line span and extracted identifier references for indexing.
+#[derive(Debug, Clone)]
+pub struct ExtractedSymbolInfo {
+    pub symbol: Symbol,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub references: Vec<String>,
 }
 
 pub struct AstEngine;
@@ -259,8 +269,31 @@ impl AstEngine {
         source: &str,
         lang: Language,
     ) -> Result<Vec<Symbol>, AstError> {
-        let spec = LanguageSpec::for_language(lang);
         let tree = self.parse(source, lang)?;
+        let infos = self.extract_from_tree(file_path, source, lang, &tree, false)?;
+        Ok(infos.into_iter().map(|info| info.symbol).collect())
+    }
+
+    /// Extracts symbols, 1-based line spans, and call/reference identifiers in a single parse.
+    pub fn extract_index_data(
+        &self,
+        file_path: &str,
+        source: &str,
+        lang: Language,
+    ) -> Result<Vec<ExtractedSymbolInfo>, AstError> {
+        let tree = self.parse(source, lang)?;
+        self.extract_from_tree(file_path, source, lang, &tree, true)
+    }
+
+    fn extract_from_tree(
+        &self,
+        file_path: &str,
+        source: &str,
+        lang: Language,
+        tree: &Tree,
+        collect_refs: bool,
+    ) -> Result<Vec<ExtractedSymbolInfo>, AstError> {
+        let spec = LanguageSpec::for_language(lang);
         let query = Query::new(&spec.ts_language, spec.query_src)?;
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
@@ -290,7 +323,7 @@ impl AstEngine {
         let idx_iface_vis = query.capture_index_for_name("interface.vis");
         let idx_iface_name = query.capture_index_for_name("interface.name");
 
-        let mut symbols = Vec::new();
+        let mut results = Vec::new();
 
         while let Some(m) = matches.next() {
             let cap_node = |idx: Option<u32>| -> Option<Node<'_>> {
@@ -332,18 +365,30 @@ impl AstEngine {
                 );
                 let logic_hash = Self::combine_hashes(&sig_hash, &body_hash);
 
-                symbols.push(Symbol {
-                    id: format!("{file_path}::{name}@{}", item.start_byte()),
-                    name,
-                    kind,
-                    file_path: file_path.to_string(),
-                    start_byte: item.start_byte(),
-                    end_byte: item.end_byte(),
-                    signature,
-                    sig_hash,
-                    body_hash,
-                    logic_hash,
-                    is_exported,
+                let (start_line, end_line) = Self::node_line_span(item);
+                let references = if collect_refs {
+                    Self::collect_node_references(item, source, &name)
+                } else {
+                    Vec::new()
+                };
+
+                results.push(ExtractedSymbolInfo {
+                    symbol: Symbol {
+                        id: format!("{file_path}::{name}@{}", item.start_byte()),
+                        name,
+                        kind,
+                        file_path: file_path.to_string(),
+                        start_byte: item.start_byte(),
+                        end_byte: item.end_byte(),
+                        signature,
+                        sig_hash,
+                        body_hash,
+                        logic_hash,
+                        is_exported,
+                    },
+                    start_line,
+                    end_line,
+                    references,
                 });
             } else if let Some((item, name_node, vis, kind)) = cap_node(idx_struct_item)
                 .map(|item| {
@@ -403,24 +448,98 @@ impl AstEngine {
                 let body_hash = AstLogicHash::new("");
                 let logic_hash = Self::combine_hashes(&sig_hash, &body_hash);
 
-                symbols.push(Symbol {
-                    id: format!("{file_path}::{name}@{}", item.start_byte()),
-                    name,
-                    kind,
-                    file_path: file_path.to_string(),
-                    start_byte: item.start_byte(),
-                    end_byte: item.end_byte(),
-                    signature: source[item.start_byte()..item.end_byte()].to_string(),
-                    sig_hash,
-                    body_hash,
-                    logic_hash,
-                    is_exported,
+                let (start_line, end_line) = Self::node_line_span(item);
+                let references = if collect_refs {
+                    Self::collect_node_references(item, source, &name)
+                } else {
+                    Vec::new()
+                };
+
+                results.push(ExtractedSymbolInfo {
+                    symbol: Symbol {
+                        id: format!("{file_path}::{name}@{}", item.start_byte()),
+                        name,
+                        kind,
+                        file_path: file_path.to_string(),
+                        start_byte: item.start_byte(),
+                        end_byte: item.end_byte(),
+                        signature: source[item.start_byte()..item.end_byte()].to_string(),
+                        sig_hash,
+                        body_hash,
+                        logic_hash,
+                        is_exported,
+                    },
+                    start_line,
+                    end_line,
+                    references,
                 });
             }
         }
 
-        symbols.sort_by_key(|s| s.start_byte);
-        Ok(symbols)
+        results.sort_by_key(|info| info.symbol.start_byte);
+        Ok(results)
+    }
+
+    fn node_line_span(node: Node<'_>) -> (usize, usize) {
+        let start_line = node.start_position().row + 1;
+        let end_pos = node.end_position();
+        let end_line = if end_pos.column == 0 && end_pos.row > node.start_position().row {
+            end_pos.row
+        } else {
+            end_pos.row + 1
+        };
+        (start_line, end_line)
+    }
+
+    fn collect_node_references(node: Node<'_>, source: &str, self_name: &str) -> Vec<String> {
+        let mut refs = BTreeSet::new();
+        Self::walk_identifiers(node, source, self_name, &mut refs);
+        refs.into_iter().collect()
+    }
+
+    fn walk_identifiers(
+        node: Node<'_>,
+        source: &str,
+        self_name: &str,
+        out: &mut BTreeSet<String>,
+    ) {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "line_comment"
+                | "block_comment"
+                | "comment"
+                | "string_literal"
+                | "raw_string_literal"
+                | "string"
+                | "template_string"
+                | "interpreted_string_literal"
+        ) {
+            return;
+        }
+
+        if node.child_count() == 0 {
+            if matches!(
+                kind,
+                "identifier"
+                    | "type_identifier"
+                    | "field_identifier"
+                    | "property_identifier"
+                    | "shorthand_field_identifier"
+                    | "constant"
+            ) {
+                let text = source[node.start_byte()..node.end_byte()].trim();
+                if !text.is_empty() && text != self_name {
+                    out.insert(text.to_string());
+                }
+            }
+            return;
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            Self::walk_identifiers(child, source, self_name, out);
+        }
     }
 
     /// Generates a high-density skeleton, replacing function/method bodies with placeholders.

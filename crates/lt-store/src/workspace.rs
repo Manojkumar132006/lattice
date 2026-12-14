@@ -1,10 +1,15 @@
 use crate::cas::{ObjectStore, StoreError};
+use crate::index::{
+    CallEdge, IndexStats, IndexUpdateStats, IndexedSymbol, SymbolIndex, SymbolSearchHit,
+};
+use lt_ast::{detect_language, AstEngine};
 use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
@@ -32,6 +37,7 @@ pub struct WorkspaceStore {
     pub(crate) cas: ObjectStore,
     lt_root: PathBuf,
     workspaces_dir: PathBuf,
+    last_index_update: Arc<Mutex<Option<IndexUpdateStats>>>,
 }
 
 impl WorkspaceStore {
@@ -45,6 +51,7 @@ impl WorkspaceStore {
             cas,
             lt_root,
             workspaces_dir,
+            last_index_update: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -150,13 +157,139 @@ impl WorkspaceStore {
 
     /// Recursively snapshots `repo_root` into a **hierarchical** Merkle tree
     /// (one `TokenNode::Tree` per directory), using the local Stat Cache to
-    /// skip reading and re-hashing unchanged files.
+    /// skip reading and re-hashing unchanged files, and incrementally updating
+    /// the persistent symbol, call-edge, and BM25 lexical index under `.lt/`.
     pub fn snapshot_directory(&self, repo_root: &Path) -> Result<ObjectHash, StoreError> {
         let prev_cache = self.load_stat_cache();
         let mut next_cache = StatCache::default();
-        let root_hash = self.build_dir_tree(repo_root, repo_root, &prev_cache, &mut next_cache)?;
+        let mut fresh_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let root_hash = self.build_dir_tree(
+            repo_root,
+            repo_root,
+            &prev_cache,
+            &mut next_cache,
+            &mut fresh_sources,
+        )?;
         self.save_stat_cache(&next_cache)?;
+        self.update_symbol_index(&prev_cache, &next_cache, &fresh_sources)?;
         Ok(root_hash)
+    }
+
+    fn update_symbol_index(
+        &self,
+        prev_cache: &StatCache,
+        next_cache: &StatCache,
+        fresh_sources: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        let index_exists = SymbolIndex::exists_on_disk(&self.lt_root);
+        let no_deletions = prev_cache.entries.len() == next_cache.entries.len()
+            && prev_cache
+                .entries
+                .keys()
+                .all(|k| next_cache.entries.contains_key(k));
+
+        // Fast path: index exists, no files were re-read, and no files were removed/added.
+        if index_exists && fresh_sources.is_empty() && no_deletions {
+            let skipped_files = next_cache
+                .entries
+                .keys()
+                .filter(|path| detect_language(path).is_some())
+                .count();
+            let stats = IndexUpdateStats {
+                reindexed_files: 0,
+                skipped_files,
+                removed_files: 0,
+            };
+            if let Ok(mut guard) = self.last_index_update.lock() {
+                *guard = Some(stats);
+            }
+            return Ok(());
+        }
+
+        let mut index = SymbolIndex::load(&self.lt_root);
+        let mut removed_files = 0usize;
+        for path in index.indexed_file_paths() {
+            if !next_cache.entries.contains_key(&path) && index.remove_file(&path) {
+                removed_files += 1;
+            }
+        }
+
+        let engine = AstEngine::new();
+        let mut reindexed_files = 0usize;
+        let mut skipped_files = 0usize;
+
+        for (rel, entry) in &next_cache.entries {
+            if detect_language(rel).is_none() {
+                continue;
+            }
+            if index.is_file_current(rel, &entry.hash) {
+                skipped_files += 1;
+                continue;
+            }
+            let bytes = match fresh_sources.get(rel) {
+                Some(b) => b.clone(),
+                None => self.cas.get(&entry.hash)?,
+            };
+            let source = String::from_utf8_lossy(&bytes);
+            if index.upsert_file(&engine, rel, entry.hash.clone(), &source)? {
+                reindexed_files += 1;
+            }
+        }
+
+        let stats = IndexUpdateStats {
+            reindexed_files,
+            skipped_files,
+            removed_files,
+        };
+        index.set_last_update(stats.clone());
+        if let Ok(mut guard) = self.last_index_update.lock() {
+            *guard = Some(stats);
+        }
+
+        if reindexed_files > 0 || removed_files > 0 || !index_exists {
+            index.save(&self.lt_root)?;
+        }
+        Ok(())
+    }
+
+    /// Returns statistics for the persisted symbol, edge, and BM25 lexical index.
+    pub fn index_stats(&self) -> Result<IndexStats, StoreError> {
+        let mut stats = SymbolIndex::load(&self.lt_root).stats();
+        if let Ok(guard) = self.last_index_update.lock() {
+            if let Some(last) = guard.as_ref() {
+                stats.last_update = last.clone();
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Returns all indexed symbols for `file_path` without re-parsing the repo.
+    pub fn get_file_symbols(&self, file_path: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
+        Ok(SymbolIndex::load(&self.lt_root).get_file_symbols(file_path))
+    }
+
+    /// Returns all indexed symbols whose exact name matches `name`.
+    pub fn find_symbols_by_name(&self, name: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
+        Ok(SymbolIndex::load(&self.lt_root).find_symbols_by_name(name))
+    }
+
+    /// Runs a BM25 lexical query over the persisted symbol index without re-parsing the repo.
+    pub fn search_symbols(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolSearchHit>, StoreError> {
+        Ok(SymbolIndex::load(&self.lt_root).search_symbols(query, limit))
+    }
+
+    /// Returns all persisted call/reference edges targeting `symbol_name`.
+    pub fn find_callers(&self, symbol_name: &str) -> Result<Vec<CallEdge>, StoreError> {
+        Ok(SymbolIndex::load(&self.lt_root).find_callers(symbol_name))
+    }
+
+    /// Returns all persisted call/reference edges originating from `symbol_id`.
+    pub fn find_callees(&self, symbol_id: &str) -> Result<Vec<CallEdge>, StoreError> {
+        Ok(SymbolIndex::load(&self.lt_root).find_callees(symbol_id))
     }
 
     fn build_dir_tree(
@@ -165,6 +298,7 @@ impl WorkspaceStore {
         current: &Path,
         prev_cache: &StatCache,
         next_cache: &mut StatCache,
+        fresh_sources: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<ObjectHash, StoreError> {
         let mut entries = BTreeMap::new();
 
@@ -180,7 +314,7 @@ impl WorkspaceStore {
                     continue;
                 }
                 let child_tree_hash =
-                    self.build_dir_tree(root, &path, prev_cache, next_cache)?;
+                    self.build_dir_tree(root, &path, prev_cache, next_cache, fresh_sources)?;
                 entries.insert(name_str, child_tree_hash);
             } else if file_type.is_file() {
                 let rel = path
@@ -202,7 +336,11 @@ impl WorkspaceStore {
                     }
                     _ => {
                         let bytes = fs::read(&path)?;
-                        self.cas.put(&bytes)?
+                        let hash = self.cas.put(&bytes)?;
+                        if detect_language(&rel).is_some() {
+                            fresh_sources.insert(rel.clone(), bytes);
+                        }
+                        hash
                     }
                 };
 
