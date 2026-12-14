@@ -1,5 +1,6 @@
-use lt_core::{AgentWorkspace, ObjectHash, PromotionGate};
+use lt_core::{AgentWorkspace, ObjectHash, PromotionGate, TokenNode};
 use lt_store::{hash_bytes, StoreError, WorkspaceStore};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -133,6 +134,291 @@ fn try_native_cow_file(src: &Path, dst: &Path) -> Result<(), String> {
     {
         let _ = (src, dst);
         Err("native CoW cloning is not supported on this operating system".to_string())
+    }
+}
+
+/// Attempts a 1-syscall native CoW directory clone (`clonefile(src_dir, dst_dir, CLONE_NOFOLLOW)`
+/// on macOS APFS). `dst` must not exist beforehand, while `dst.parent()` must exist.
+fn try_native_cow_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        try_native_cow_file(src, dst)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        Err("1-syscall directory CoW is only supported on macOS APFS".to_string())
+    }
+}
+
+/// Clones `src` directory into `dst` using 1-syscall directory CoW when available,
+/// falling back to per-file CoW / byte copy according to `allow_fallback` and `force_fallback`.
+fn clone_dir_cow_fast(
+    src: &Path,
+    dst: &Path,
+    allow_fallback: bool,
+    force_fallback: bool,
+) -> Result<(bool, Option<String>), SandboxError> {
+    if !force_fallback && try_native_cow_dir(src, dst).is_ok() {
+        return Ok((true, None));
+    }
+    let report = clone_dir_cow_with_options(src, dst, allow_fallback, force_fallback)?;
+    Ok((report.used_cow, report.fallback_warning))
+}
+
+#[derive(Default)]
+struct TreeFileDiff {
+    upserts: Vec<(String, ObjectHash)>,
+    deletes: Vec<String>,
+}
+
+fn is_cas_tree_node(store: &WorkspaceStore, hash: &ObjectHash) -> bool {
+    let maybe_tree = match store.cas().object_file_path(hash) {
+        Ok(path) if path.exists() => {
+            let mut is_tree = false;
+            if let Ok(mut f) = fs::File::open(&path) {
+                use std::io::Read;
+                let mut prefix = [0u8; 8];
+                if let Ok(n) = f.read(&mut prefix) {
+                    is_tree = n == 8 && &prefix == b"{\"Tree\":";
+                }
+            }
+            is_tree
+        }
+        _ => true,
+    };
+    maybe_tree && matches!(store.cas().get_json::<TokenNode>(hash), Ok(TokenNode::Tree { .. }))
+}
+
+fn collect_subtree_entries(
+    store: &WorkspaceStore,
+    hash: &ObjectHash,
+    prefix: &str,
+    out: &mut Vec<(String, ObjectHash)>,
+) -> Result<(), StoreError> {
+    if is_cas_tree_node(store, hash) {
+        if let TokenNode::Tree { entries } = store.cas().get_json::<TokenNode>(hash)? {
+            for (name, child_hash) in entries {
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                collect_subtree_entries(store, &child_hash, &rel, out)?;
+            }
+            return Ok(());
+        }
+    }
+    if !prefix.is_empty() {
+        out.push((prefix.to_string(), hash.clone()));
+    }
+    Ok(())
+}
+
+fn diff_tree_nodes(
+    store: &WorkspaceStore,
+    base_hash: &ObjectHash,
+    head_hash: &ObjectHash,
+    prefix: &str,
+    diff: &mut TreeFileDiff,
+) -> Result<(), StoreError> {
+    if base_hash == head_hash {
+        return Ok(());
+    }
+
+    let base_is_tree = is_cas_tree_node(store, base_hash);
+    let head_is_tree = is_cas_tree_node(store, head_hash);
+
+    match (base_is_tree, head_is_tree) {
+        (true, true) => {
+            let TokenNode::Tree {
+                entries: base_entries,
+            } = store.cas().get_json::<TokenNode>(base_hash)?
+            else {
+                return Ok(());
+            };
+            let TokenNode::Tree {
+                entries: head_entries,
+            } = store.cas().get_json::<TokenNode>(head_hash)?
+            else {
+                return Ok(());
+            };
+
+            let mut all_names: BTreeMap<&str, (Option<&ObjectHash>, Option<&ObjectHash>)> =
+                BTreeMap::new();
+            for (name, hash) in &base_entries {
+                all_names.entry(name.as_str()).or_default().0 = Some(hash);
+            }
+            for (name, hash) in &head_entries {
+                all_names.entry(name.as_str()).or_default().1 = Some(hash);
+            }
+
+            for (name, (b_opt, h_opt)) in all_names {
+                let rel = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                match (b_opt, h_opt) {
+                    (Some(b), Some(h)) => {
+                        if b != h {
+                            diff_tree_nodes(store, b, h, &rel, diff)?;
+                        }
+                    }
+                    (Some(b), None) => {
+                        let mut removed = Vec::new();
+                        collect_subtree_entries(store, b, &rel, &mut removed)?;
+                        diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
+                    }
+                    (None, Some(h)) => {
+                        collect_subtree_entries(store, h, &rel, &mut diff.upserts)?;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        (true, false) => {
+            let mut removed = Vec::new();
+            collect_subtree_entries(store, base_hash, prefix, &mut removed)?;
+            diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
+            if !prefix.is_empty() {
+                diff.upserts.push((prefix.to_string(), head_hash.clone()));
+            }
+        }
+        (false, true) => {
+            if !prefix.is_empty() {
+                diff.deletes.push(prefix.to_string());
+            }
+            collect_subtree_entries(store, head_hash, prefix, &mut diff.upserts)?;
+        }
+        (false, false) => {
+            if !prefix.is_empty() {
+                diff.upserts.push((prefix.to_string(), head_hash.clone()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_cas_blob_cow(
+    store: &WorkspaceStore,
+    blob_hash: &ObjectHash,
+    dest: &Path,
+    allow_fallback: bool,
+    force_fallback: bool,
+) -> Result<(bool, Option<String>), SandboxError> {
+    if let Ok(cas_path) = store.cas().object_file_path(blob_hash) {
+        if cas_path.exists() {
+            return clone_file_cow_with_options(
+                &cas_path,
+                dest,
+                allow_fallback,
+                force_fallback,
+            );
+        }
+    }
+    let bytes = store.cas().get(blob_hash)?;
+    fs::write(dest, bytes)?;
+    Ok((!force_fallback, None))
+}
+
+fn sandbox_base_dir(
+    store: &WorkspaceStore,
+    sandbox_root: &Path,
+    base_tree: &ObjectHash,
+) -> PathBuf {
+    let bases_root = sandbox_root
+        .parent()
+        .map(|p| p.join("sandbox_bases"))
+        .unwrap_or_else(|| store.lt_root().join("sandbox_bases"));
+    bases_root.join(format!("_base_{base_tree}"))
+}
+
+fn ensure_base_snapshot(
+    store: &WorkspaceStore,
+    base_tree: &ObjectHash,
+    source_root: &Path,
+    base_dir: &Path,
+    allow_fallback: bool,
+    force_fallback: bool,
+) -> Result<(bool, Option<String>), SandboxError> {
+    if base_dir.exists() {
+        return Ok((!force_fallback, None));
+    }
+
+    let bases_root = base_dir
+        .parent()
+        .expect("base_dir must have a parent directory");
+    fs::create_dir_all(bases_root)?;
+
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = bases_root.join(format!("_tmp_{base_tree}_{ts_ns}"));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let populate_res: Result<(bool, Option<String>), SandboxError> = (|| {
+        let mut any_fallback = force_fallback;
+        let mut fallback_warning: Option<String> = None;
+        let mut created_dirs = std::collections::HashSet::new();
+
+        let files = store.flatten_tree_files(base_tree)?;
+        for (rel_path, blob_hash) in files {
+            let dest = tmp_dir.join(&rel_path);
+            if let Some(parent) = dest.parent() {
+                if created_dirs.insert(parent.to_path_buf()) {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let (used_cow, warn) =
+                write_cas_blob_cow(store, &blob_hash, &dest, allow_fallback, force_fallback)?;
+            if !used_cow {
+                any_fallback = true;
+                if fallback_warning.is_none() {
+                    fallback_warning = warn;
+                }
+            }
+        }
+
+        for cache_dir in ["target", "node_modules"] {
+            let cache_src = source_root.join(cache_dir);
+            let cache_dst = tmp_dir.join(cache_dir);
+            if cache_src.is_dir() && !cache_dst.exists() {
+                let (used_cow, warn) =
+                    clone_dir_cow_fast(&cache_src, &cache_dst, allow_fallback, force_fallback)?;
+                if !used_cow {
+                    any_fallback = true;
+                    if fallback_warning.is_none() {
+                        fallback_warning = warn;
+                    }
+                }
+            }
+        }
+
+        Ok((!any_fallback, fallback_warning))
+    })();
+
+    match populate_res {
+        Ok(status) => {
+            match fs::rename(&tmp_dir, base_dir) {
+                Ok(()) => {}
+                Err(_) if base_dir.exists() => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e.into());
+                }
+            }
+            Ok(status)
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            Err(e)
+        }
     }
 }
 
@@ -341,57 +627,106 @@ impl SandboxBackend for LocalCowBackend {
             .as_nanos();
         let sandbox_id = format!("{}-{ts_ns}", workspace.workspace_id);
         let root_dir = sandbox_root.join(&sandbox_id);
-        fs::create_dir_all(&root_dir)?;
 
         let mut any_fallback = self.force_fallback;
         let mut fallback_warning: Option<String> = None;
-        let mut created_dirs = std::collections::HashSet::new();
 
-        let files = store.flatten_tree_files(&workspace.head_tree)?;
-        for (rel_path, blob_hash) in files {
-            let dest = root_dir.join(&rel_path);
-            if let Some(parent) = dest.parent() {
-                if created_dirs.insert(parent.to_path_buf()) {
-                    fs::create_dir_all(parent)?;
-                }
+        // 1. Ensure a clean CoW base snapshot exists for `workspace.base_tree` + warm caches,
+        //    then clone the entire base directory into `root_dir` in 1 OS CoW syscall.
+        let base_dir = sandbox_base_dir(store, sandbox_root, &workspace.base_tree);
+        let (base_cow, base_warn) = ensure_base_snapshot(
+            store,
+            &workspace.base_tree,
+            source_root,
+            &base_dir,
+            self.allow_fallback,
+            self.force_fallback,
+        )?;
+        if !base_cow {
+            any_fallback = true;
+            if fallback_warning.is_none() {
+                fallback_warning = base_warn;
             }
-            if let Ok(cas_path) = store.cas().object_file_path(&blob_hash) {
-                if cas_path.exists() {
-                    let (used_cow, warn) = clone_file_cow_with_options(
-                        &cas_path,
-                        &dest,
-                        self.allow_fallback,
-                        self.force_fallback,
-                    )?;
-                    if !used_cow {
-                        any_fallback = true;
-                        if fallback_warning.is_none() {
-                            fallback_warning = warn;
-                        }
-                    }
-                    continue;
-                }
-            }
-            let bytes = store.cas().get(&blob_hash)?;
-            fs::write(dest, bytes)?;
         }
 
-        // CoW-clone warm build caches (`target/`, `node_modules/`) so concurrent agents
-        // get instant isolated build directories without lock contention or silent copies.
+        let (dir_cow, dir_warn) = clone_dir_cow_fast(
+            &base_dir,
+            &root_dir,
+            self.allow_fallback,
+            self.force_fallback,
+        )?;
+        if !dir_cow {
+            any_fallback = true;
+            if fallback_warning.is_none() {
+                fallback_warning = dir_warn;
+            }
+        }
+
+        // 2. Overlay only modified, added, or deleted files between `base_tree` and `head_tree`.
+        if workspace.head_tree != workspace.base_tree {
+            let mut diff = TreeFileDiff::default();
+            diff_tree_nodes(
+                store,
+                &workspace.base_tree,
+                &workspace.head_tree,
+                "",
+                &mut diff,
+            )?;
+
+            for rel_path in diff.deletes {
+                let target = root_dir.join(&rel_path);
+                if target.is_dir() {
+                    fs::remove_dir_all(&target)?;
+                } else if target.exists() || target.is_symlink() {
+                    fs::remove_file(&target)?;
+                }
+            }
+
+            let mut created_dirs = std::collections::HashSet::new();
+            for (rel_path, blob_hash) in diff.upserts {
+                let dest = root_dir.join(&rel_path);
+                if dest.is_dir() {
+                    fs::remove_dir_all(&dest)?;
+                } else if dest.exists() || dest.is_symlink() {
+                    fs::remove_file(&dest)?;
+                }
+                if let Some(parent) = dest.parent() {
+                    if created_dirs.insert(parent.to_path_buf()) {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let (used_cow, warn) = write_cas_blob_cow(
+                    store,
+                    &blob_hash,
+                    &dest,
+                    self.allow_fallback,
+                    self.force_fallback,
+                )?;
+                if !used_cow {
+                    any_fallback = true;
+                    if fallback_warning.is_none() {
+                        fallback_warning = warn;
+                    }
+                }
+            }
+        }
+
+        // 3. CoW-clone warm build caches (`target/`, `node_modules/`) if they appeared after
+        //    the base snapshot was cached.
         for cache_dir in ["target", "node_modules"] {
             let cache_src = source_root.join(cache_dir);
             let cache_dst = root_dir.join(cache_dir);
             if cache_src.is_dir() && !cache_dst.exists() {
-                let report = clone_dir_cow_with_options(
+                let (used_cow, warn) = clone_dir_cow_fast(
                     &cache_src,
                     &cache_dst,
                     self.allow_fallback,
                     self.force_fallback,
                 )?;
-                if !report.used_cow {
+                if !used_cow {
                     any_fallback = true;
                     if fallback_warning.is_none() {
-                        fallback_warning = report.fallback_warning;
+                        fallback_warning = warn;
                     }
                 }
             }
