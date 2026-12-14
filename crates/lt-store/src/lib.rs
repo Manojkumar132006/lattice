@@ -1,4 +1,5 @@
 pub mod cas;
+mod codec;
 pub mod index;
 pub mod rebase;
 pub mod workspace;

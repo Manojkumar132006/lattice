@@ -160,8 +160,8 @@ pub fn compute_bench_report(root: &Path) -> anyhow::Result<BenchReport> {
     let lt_dir = root.join(".lt");
     let (snapshot_cold_ms, snapshot_warm_ms, snapshot_speedup) = if lt_dir.exists() {
         if let Ok(store) = WorkspaceStore::open(&lt_dir) {
-            let cache_file = lt_dir.join("stat_cache.json");
-            let _ = std::fs::remove_file(&cache_file);
+            let _ = std::fs::remove_file(lt_dir.join("stat_cache.bin"));
+            let _ = std::fs::remove_file(lt_dir.join("stat_cache.json"));
 
             let t_cold = Instant::now();
             let cold_ok = store.snapshot_directory(root).is_ok();

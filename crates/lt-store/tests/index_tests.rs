@@ -246,3 +246,65 @@ fn call_and_reference_edges_persist_and_update_incrementally() {
     assert!(!caller_names_after.contains(&"handle_login"));
     assert!(caller_names_after.contains(&"run_job"));
 }
+
+#[test]
+fn symbol_index_persists_in_binary_format_and_serves_queries_from_memory() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/auth.rs"),
+        "pub fn verify_sig(s: &str) -> bool {\n    !s.is_empty()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/api.rs"),
+        "use crate::auth::verify_sig;\n\npub fn handle_req(s: &str) -> bool {\n    verify_sig(s)\n}\n",
+    )
+    .unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+
+    let bin_path = repo.join(".lt/symbol_index.bin");
+    assert!(bin_path.exists(), "symbol_index.bin must be created");
+
+    // Reopen a fresh handle so cached_index starts empty and loads from disk once.
+    let reopened = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    assert_eq!(reopened.index_stats().unwrap().symbols_count, 2);
+
+    // Delete symbol_index.bin on disk to prove subsequent queries hit in-memory cached_index.
+    fs::remove_file(&bin_path).unwrap();
+
+    assert_eq!(reopened.index_stats().unwrap().files_count, 2);
+    assert_eq!(reopened.get_file_symbols("src/auth.rs").unwrap().len(), 1);
+    let handle_syms = reopened.find_symbols_by_name("handle_req").unwrap();
+    assert_eq!(handle_syms.len(), 1);
+    assert!(!reopened.search_symbols("verify sig", 5).unwrap().is_empty());
+    assert!(reopened
+        .find_callers("verify_sig")
+        .unwrap()
+        .iter()
+        .any(|e| e.caller_name == "handle_req"));
+    assert!(reopened
+        .find_callees(&handle_syms[0].symbol.id)
+        .unwrap()
+        .iter()
+        .any(|e| e.callee_name == "verify_sig"));
+
+    // Incremental edit + snapshot must refresh cached_index and rewrite symbol_index.bin.
+    fs::write(
+        repo.join("src/auth.rs"),
+        "pub fn verify_sig(s: &str) -> bool {\n    !s.is_empty()\n}\n\npub fn refresh_token() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+    reopened.snapshot_directory(repo).unwrap();
+
+    assert!(bin_path.exists(), "symbol_index.bin must be rewritten after edit");
+    assert_eq!(reopened.index_stats().unwrap().symbols_count, 3);
+    assert_eq!(
+        reopened.find_symbols_by_name("refresh_token").unwrap().len(),
+        1
+    );
+}
