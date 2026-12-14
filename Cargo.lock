@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "lt-ast"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "lt-core",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "lt-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "lt-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "serde",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "lt-git"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "gix",
  "lt-core",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "lt-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "lt-ast",
  "lt-core",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "lt-sandbox"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "lt-core",
  "lt-store",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "lt-server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "lt-core",
  "lt-mcp",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "lt-store"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "lt-ast",
