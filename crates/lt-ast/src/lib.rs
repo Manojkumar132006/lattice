@@ -4,7 +4,10 @@ pub mod slice;
 
 pub use diff::{find_callers, semantic_diff_file};
 pub use merge::semantic_merge_file;
-pub use slice::extract_token_slice;
+pub use slice::{
+    count_o200k_tokens, extract_ranked_token_slice, extract_token_slice, RankedSliceOptions,
+    SliceGraphEdge,
+};
 
 use lt_core::{AstLogicHash, Language, Symbol, SymbolKind, SymbolSkeleton};
 use sha2::{Digest, Sha256};

@@ -21,3 +21,4 @@ tree-sitter-cpp.workspace = true
 tree-sitter-c-sharp.workspace = true
 tree-sitter-ruby.workspace = true
 streaming-iterator.workspace = true
+tiktoken-rs.workspace = true
