@@ -1385,6 +1385,7 @@ dependencies = [
  "sha2",
  "streaming-iterator",
  "thiserror",
+ "tiktoken-rs",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-c-sharp",
