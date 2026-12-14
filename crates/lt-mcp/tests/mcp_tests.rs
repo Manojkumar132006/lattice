@@ -60,6 +60,7 @@ pub fn big_unrelated() -> i32 {
         names,
         vec![
             "lt_workspace_snapshot",
+            "lt_find_symbols",
             "lt_get_symbol_skeleton",
             "lt_get_token_slice",
             "lt_semantic_diff",
@@ -197,4 +198,272 @@ pub fn big_unrelated() -> i32 {
     // Telemetry log should have recorded 7 events in .lt/metrics.jsonl
     let metrics_raw = fs::read_to_string(repo.join(".lt/metrics.jsonl")).unwrap();
     assert_eq!(metrics_raw.lines().count(), 7);
+}
+
+#[test]
+fn mcp_find_symbols_returns_ranked_matches_with_call_graph_and_metrics() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/auth.rs"),
+        r#"
+pub fn verify_token(token: &str) -> bool {
+    decode_jwt(token)
+}
+
+fn decode_jwt(token: &str) -> bool {
+    !token.is_empty()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/api.rs"),
+        r#"
+use crate::auth::verify_token;
+
+pub fn handle_login(token: &str) -> bool {
+    verify_token(token)
+}
+"#,
+    )
+    .unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+
+    let server = McpServer::with_root(repo);
+    let resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(10)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "verify_token" }
+            })),
+        })
+        .unwrap();
+
+    let result = resp.result.unwrap();
+    assert!(result.get("isError").is_none());
+    let text = result["content"][0]["text"].as_str().unwrap();
+
+    // Should include symbol name, kind, file path, exact 1-based line span, signature, and caller/callee graph
+    assert!(text.contains("verify_token"), "output: {text}");
+    assert!(text.contains("src/auth.rs:2-4"), "output: {text}");
+    assert!(text.contains("callers (1): src/api.rs::handle_login"), "output: {text}");
+    assert!(text.contains("callees (2): decode_jwt, token"), "output: {text}");
+
+    // Should record a MetricEvent for lt_find_symbols
+    let metrics_raw = fs::read_to_string(repo.join(".lt/metrics.jsonl")).unwrap();
+    let last_line: serde_json::Value =
+        serde_json::from_str(metrics_raw.lines().last().unwrap()).unwrap();
+    assert_eq!(last_line["tool"], "lt_find_symbols");
+    assert_eq!(last_line["target"], "verify_token");
+}
+
+#[test]
+fn mcp_find_symbols_paginates_bounds_tokens_and_handles_empty_matches() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let mut src = String::new();
+    for i in 1..=6 {
+        src.push_str(&format!(
+            "pub fn process_item_{i}(val: i32) -> i32 {{ val + {i} }}\n"
+        ));
+    }
+    fs::write(repo.join("src/items.rs"), src).unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+    let server = McpServer::with_root(repo);
+
+    // 1. Page 1 (limit=2, offset=0)
+    let page1 = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "process_item", "limit": 2, "offset": 0 }
+            })),
+        })
+        .unwrap();
+    let page1_text = page1.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(page1_text.contains("showing 1..2 of 6"), "page1: {page1_text}");
+    assert!(page1_text.contains("pass offset=2"), "page1: {page1_text}");
+
+    // 2. Page 2 (limit=2, offset=2)
+    let page2 = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "process_item", "limit": 2, "offset": 2 }
+            })),
+        })
+        .unwrap();
+    let page2_text = page2.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(page2_text.contains("showing 3..4 of 6"), "page2: {page2_text}");
+    assert!(page2_text.contains("pass offset=4"), "page2: {page2_text}");
+
+    // 3. Token budget truncation (max_tokens=100)
+    let bounded = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(3)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "process_item", "limit": 10, "max_tokens": 100 }
+            })),
+        })
+        .unwrap();
+    let bounded_text = bounded.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        bounded_text.contains("Token budget (100 tokens) reached"),
+        "bounded: {bounded_text}"
+    );
+
+    // 4. Empty match returns actionable hint
+    let empty = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(4)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "nonexistent_xyz_symbol" }
+            })),
+        })
+        .unwrap();
+    let empty_text = empty.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        empty_text.contains("No symbols matched query 'nonexistent_xyz_symbol'"),
+        "empty: {empty_text}"
+    );
+}
+
+#[test]
+fn mcp_get_token_slice_resolves_without_file_path_or_returns_hints() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/a.rs"),
+        r#"
+pub fn unique_helper(n: i32) -> i32 {
+    n * 42
+}
+
+pub fn duplicate_fn() -> i32 {
+    1
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/b.rs"),
+        r#"
+pub fn duplicate_fn() -> i32 {
+    2
+}
+"#,
+    )
+    .unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+    let server = McpServer::with_root(repo);
+
+    // 1. tools/list schema should only require symbol_name for lt_get_token_slice
+    let list_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/list".to_string(),
+            params: None,
+        })
+        .unwrap();
+    let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
+    let slice_tool = tools
+        .iter()
+        .find(|t| t["name"] == "lt_get_token_slice")
+        .unwrap();
+    assert_eq!(slice_tool["inputSchema"]["required"], json!(["symbol_name"]));
+
+    // 2. Unique symbol resolves cleanly without file_path
+    let unique_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_token_slice",
+                "arguments": { "symbol_name": "unique_helper" }
+            })),
+        })
+        .unwrap();
+    let unique_res = unique_resp.result.unwrap();
+    assert!(unique_res.get("isError").is_none(), "res: {unique_res}");
+    let unique_text = unique_res["content"][0]["text"].as_str().unwrap();
+    assert!(unique_text.contains("src/a.rs::unique_helper"), "text: {unique_text}");
+    assert!(unique_text.contains("n * 42"), "text: {unique_text}");
+
+    // 3. Ambiguous symbol returns actionable hint with candidate paths and lt_find_symbols
+    let ambig_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(3)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_token_slice",
+                "arguments": { "symbol_name": "duplicate_fn" }
+            })),
+        })
+        .unwrap();
+    let ambig_res = ambig_resp.result.unwrap();
+    assert_eq!(ambig_res["isError"], json!(true));
+    let ambig_text = ambig_res["content"][0]["text"].as_str().unwrap();
+    assert!(ambig_text.contains("src/a.rs"), "ambig: {ambig_text}");
+    assert!(ambig_text.contains("src/b.rs"), "ambig: {ambig_text}");
+    assert!(ambig_text.contains("lt_find_symbols"), "ambig: {ambig_text}");
+
+    // 4. Missing symbol returns actionable hint pointing to lt_find_symbols
+    let missing_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(4)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_token_slice",
+                "arguments": { "symbol_name": "no_such_symbol" }
+            })),
+        })
+        .unwrap();
+    let missing_res = missing_resp.result.unwrap();
+    assert_eq!(missing_res["isError"], json!(true));
+    let missing_text = missing_res["content"][0]["text"].as_str().unwrap();
+    assert!(missing_text.contains("lt_find_symbols"), "missing: {missing_text}");
 }

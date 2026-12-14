@@ -3,7 +3,7 @@ pub mod telemetry;
 use lt_ast::{detect_language, extract_token_slice, semantic_diff_file, AstEngine};
 use lt_core::{DiffKind, Language, ObjectHash, SemVerImpact};
 use lt_sandbox::{verify_workspace, LocalCowBackend};
-use lt_store::{hash_bytes, WorkspaceStore};
+use lt_store::{hash_bytes, IndexedSymbol, SymbolIndex, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +147,20 @@ impl McpServer {
                             }
                         },
                         {
+                            "name": "lt_find_symbols",
+                            "description": "Searches the persistent Symbol index by keyword or symbol name without needing file_path upfront. Returns paginated, token-bounded digests with file paths, 1-based line spans, signatures, and immediate caller/callee counts.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "query": { "type": "string" },
+                                    "limit": { "type": "integer" },
+                                    "offset": { "type": "integer" },
+                                    "max_tokens": { "type": "integer" }
+                                },
+                                "required": ["query"]
+                            }
+                        },
+                        {
                             "name": "lt_get_symbol_skeleton",
                             "description": "Extracts high-density symbol skeletons from a source file, stripping bodies to minimize tokens. Returns a reversible stub when unchanged unless refresh=true.",
                             "inputSchema": {
@@ -161,7 +175,7 @@ impl McpServer {
                         },
                         {
                             "name": "lt_get_token_slice",
-                            "description": "Extracts a targeted token slice containing one symbol's body, its callers, and exported file signatures. Returns a reversible stub when unchanged unless refresh=true.",
+                            "description": "Extracts a targeted token slice containing one symbol's body, its callers, and exported file signatures. file_path is optional when symbol_name uniquely resolves via the persistent index. Returns a reversible stub when unchanged unless refresh=true.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -169,7 +183,7 @@ impl McpServer {
                                     "symbol_name": { "type": "string" },
                                     "refresh": { "type": "boolean" }
                                 },
-                                "required": ["file_path", "symbol_name"]
+                                "required": ["symbol_name"]
                             }
                         },
                         {
@@ -224,6 +238,7 @@ impl McpServer {
 
         let result_text = match tool_name {
             "lt_workspace_snapshot" => self.tool_workspace_snapshot(&args),
+            "lt_find_symbols" => self.tool_find_symbols(&args),
             "lt_get_symbol_skeleton" => self.tool_get_symbol_skeleton(&args),
             "lt_get_token_slice" => self.tool_get_token_slice(&args),
             "lt_semantic_diff" => self.tool_semantic_diff(&args),
@@ -268,6 +283,196 @@ impl McpServer {
         } else {
             self.repo_root.join(p)
         }
+    }
+
+    fn ensure_symbol_index(&self) -> Result<WorkspaceStore, String> {
+        let store = WorkspaceStore::open(self.repo_root.join(".lt"))
+            .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
+        if !SymbolIndex::exists_on_disk(store.lt_root()) {
+            store
+                .snapshot_directory(&self.repo_root)
+                .map_err(|e| format!("Failed to build symbol index: {e}"))?;
+        }
+        Ok(store)
+    }
+
+    fn tool_find_symbols(&self, args: &Value) -> Result<String, String> {
+        let start = Instant::now();
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or("Missing required argument: query")?;
+
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 25) as usize;
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1500)
+            .clamp(100, 8000) as usize;
+
+        let store = self.ensure_symbol_index()?;
+        let index = SymbolIndex::load(store.lt_root());
+
+        // Combine exact name matches first, then BM25 lexical hits (deduped by symbol ID).
+        let mut seen = BTreeSet::new();
+        let mut matches: Vec<IndexedSymbol> = Vec::new();
+
+        for entry in index.find_symbols_by_name(query) {
+            if seen.insert(entry.symbol.id.clone()) {
+                matches.push(entry);
+            }
+        }
+        for hit in index.search_symbols(query, 100) {
+            if seen.insert(hit.entry.symbol.id.clone()) {
+                matches.push(hit.entry);
+            }
+        }
+
+        let total = matches.len();
+        if total == 0 || offset >= total {
+            let output = if total == 0 {
+                format!(
+                    "No symbols matched query '{query}'. Try a broader keyword (e.g. function or struct name), or run lt_workspace_snapshot if files were recently added."
+                )
+            } else {
+                format!(
+                    "No more symbols at offset {offset} for '{query}' (total matches: {total}). Pass offset=0 to view from the beginning."
+                )
+            };
+            let served_tokens = count_bpe_tokens(&output);
+            record_metric(
+                &self.repo_root,
+                &MetricEvent {
+                    tool: "lt_find_symbols".to_string(),
+                    target: query.to_string(),
+                    raw_tokens: 0,
+                    served_tokens,
+                    saved_tokens: 0,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                },
+            );
+            return Ok(output);
+        }
+
+        let window: Vec<&IndexedSymbol> = matches.iter().skip(offset).take(limit).collect();
+        let mut blocks = Vec::new();
+        let mut matched_files = BTreeSet::new();
+        let mut used_tokens = 0usize;
+        let mut shown = 0usize;
+        let mut truncated_by_budget = false;
+
+        for (idx, entry) in window.iter().enumerate() {
+            let callers = index.find_callers(&entry.symbol.name);
+            let callees = index.find_callees(&entry.symbol.id);
+
+            let top_callers: Vec<String> = callers
+                .iter()
+                .take(5)
+                .map(|c| format!("{}::{}", c.caller_file, c.caller_name))
+                .collect();
+            let top_callees: Vec<String> =
+                callees.iter().take(5).map(|c| c.callee_name.clone()).collect();
+
+            let callers_summary = if callers.is_empty() {
+                "none".to_string()
+            } else if callers.len() > 5 {
+                format!("{}, ... (+{} more)", top_callers.join(", "), callers.len() - 5)
+            } else {
+                top_callers.join(", ")
+            };
+
+            let callees_summary = if callees.is_empty() {
+                "none".to_string()
+            } else if callees.len() > 5 {
+                format!("{}, ... (+{} more)", top_callees.join(", "), callees.len() - 5)
+            } else {
+                top_callees.join(", ")
+            };
+
+            let sig_single_line = entry
+                .symbol
+                .signature
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let block = format!(
+                "{}. [{:?}] {} — {}:{}-{}\n   sig: {}\n   callers ({}): {}\n   callees ({}): {}",
+                offset + idx + 1,
+                entry.symbol.kind,
+                entry.symbol.name,
+                entry.symbol.file_path,
+                entry.start_line,
+                entry.end_line,
+                sig_single_line,
+                callers.len(),
+                callers_summary,
+                callees.len(),
+                callees_summary
+            );
+
+            let block_tokens = count_bpe_tokens(&block);
+            // Always emit at least 1 entry so callers make progress; enforce budget on subsequent entries.
+            if shown > 0 && used_tokens + block_tokens > max_tokens {
+                truncated_by_budget = true;
+                break;
+            }
+            used_tokens += block_tokens;
+            shown += 1;
+            matched_files.insert(entry.symbol.file_path.clone());
+            blocks.push(block);
+        }
+
+        let next_offset = offset + shown;
+        let header = format!(
+            "// Lattice Symbol Search: \"{}\" (showing {}..{} of {})",
+            query,
+            offset + 1,
+            next_offset,
+            total
+        );
+        let mut parts = vec![header];
+        parts.extend(blocks);
+
+        if truncated_by_budget {
+            parts.push(format!(
+                "// Token budget ({max_tokens} tokens) reached; pass offset={next_offset} for remaining results."
+            ));
+        } else if next_offset < total {
+            parts.push(format!(
+                "// More results available: pass offset={next_offset} (total={total})"
+            ));
+        }
+
+        let output = parts.join("\n");
+        let raw_tokens: usize = matched_files
+            .iter()
+            .filter_map(|rel| fs::read_to_string(self.resolve_path(rel)).ok())
+            .map(|src| count_bpe_tokens(&src))
+            .sum();
+        let served_tokens = count_bpe_tokens(&output);
+        let saved_tokens = raw_tokens.saturating_sub(served_tokens);
+
+        record_metric(
+            &self.repo_root,
+            &MetricEvent {
+                tool: "lt_find_symbols".to_string(),
+                target: query.to_string(),
+                raw_tokens,
+                served_tokens,
+                saved_tokens,
+                latency_ms: start.elapsed().as_millis() as u64,
+            },
+        );
+
+        Ok(output)
     }
 
     fn tool_workspace_snapshot(&self, args: &Value) -> Result<String, String> {
@@ -416,25 +621,68 @@ impl McpServer {
 
     fn tool_get_token_slice(&self, args: &Value) -> Result<String, String> {
         let start = Instant::now();
-        let file_path = args
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing required argument: file_path")?;
         let symbol_name = args
             .get("symbol_name")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or("Missing required argument: symbol_name")?;
 
-        let full_path = self.resolve_path(file_path);
+        let file_path: String = match args
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(p) => p.to_string(),
+            None => {
+                let store = self.ensure_symbol_index()?;
+                let hits = store
+                    .find_symbols_by_name(symbol_name)
+                    .map_err(|e| format!("Symbol index error: {e}"))?;
+                match hits.len() {
+                    0 => {
+                        return Err(format!(
+                            "Symbol '{symbol_name}' not found in persistent index. Call lt_find_symbols(query: \"{symbol_name}\") to search by keyword or partial name."
+                        ));
+                    }
+                    1 => hits[0].symbol.file_path.clone(),
+                    n => {
+                        let candidates: Vec<String> = hits
+                            .iter()
+                            .take(5)
+                            .map(|h| {
+                                format!("{}:{}-{}", h.symbol.file_path, h.start_line, h.end_line)
+                            })
+                            .collect();
+                        let suffix = if n > 5 {
+                            format!(", ... (+{} more)", n - 5)
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!(
+                            "Ambiguous symbol '{symbol_name}' found in {n} locations ({}{suffix}). Pass `file_path` to lt_get_token_slice or call lt_find_symbols(query: \"{symbol_name}\") to inspect callers/callees.",
+                            candidates.join(", ")
+                        ));
+                    }
+                }
+            }
+        };
+
+        let full_path = self.resolve_path(&file_path);
         let source = fs::read_to_string(&full_path)
             .map_err(|e| format!("Failed to read '{}': {e}", full_path.display()))?;
-        let lang = detect_language(file_path).unwrap_or(Language::Rust);
+        let lang = detect_language(&file_path).unwrap_or(Language::Rust);
 
         let engine = AstEngine::new();
-        let corpus = [(file_path, source.as_str())];
-        let slice = extract_token_slice(&engine, file_path, &source, symbol_name, lang, &corpus)
+        let corpus = [(file_path.as_str(), source.as_str())];
+        let slice = extract_token_slice(&engine, &file_path, &source, symbol_name, lang, &corpus)
             .map_err(|e| format!("Slice extraction failed: {e}"))?
-            .ok_or_else(|| format!("Symbol '{symbol_name}' not found in '{file_path}'"))?;
+            .ok_or_else(|| {
+                format!(
+                    "Symbol '{symbol_name}' not found in '{file_path}'. Call lt_find_symbols(query: \"{symbol_name}\") to locate it."
+                )
+            })?;
 
         let rendered = format!(
             "// Target: {}::{}\n{}\n\n// Callers: {}\n// Exported Siblings:\n{}",
