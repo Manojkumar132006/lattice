@@ -12,6 +12,7 @@ pub use slice::{
 use lt_core::{AstLogicHash, Language, Symbol, SymbolKind, SymbolSkeleton};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{Language as TsLanguage, Node, Parser, Query, QueryCursor, Tree};
@@ -288,6 +289,38 @@ impl AstEngine {
         self.extract_from_tree(file_path, source, lang, &tree, true)
     }
 
+    fn cached_query(lang: Language) -> &'static Query {
+        static RUST: OnceLock<Query> = OnceLock::new();
+        static TYPESCRIPT: OnceLock<Query> = OnceLock::new();
+        static JAVASCRIPT: OnceLock<Query> = OnceLock::new();
+        static PYTHON: OnceLock<Query> = OnceLock::new();
+        static GO: OnceLock<Query> = OnceLock::new();
+        static JAVA: OnceLock<Query> = OnceLock::new();
+        static C: OnceLock<Query> = OnceLock::new();
+        static CPP: OnceLock<Query> = OnceLock::new();
+        static CSHARP: OnceLock<Query> = OnceLock::new();
+        static RUBY: OnceLock<Query> = OnceLock::new();
+
+        let lock = match lang {
+            Language::Rust => &RUST,
+            Language::TypeScript => &TYPESCRIPT,
+            Language::JavaScript => &JAVASCRIPT,
+            Language::Python => &PYTHON,
+            Language::Go => &GO,
+            Language::Java => &JAVA,
+            Language::C => &C,
+            Language::Cpp => &CPP,
+            Language::CSharp => &CSHARP,
+            Language::Ruby => &RUBY,
+        };
+
+        lock.get_or_init(|| {
+            let spec = LanguageSpec::for_language(lang);
+            Query::new(&spec.ts_language, spec.query_src)
+                .expect("built-in tree-sitter query should be valid")
+        })
+    }
+
     fn extract_from_tree(
         &self,
         file_path: &str,
@@ -296,10 +329,9 @@ impl AstEngine {
         tree: &Tree,
         collect_refs: bool,
     ) -> Result<Vec<ExtractedSymbolInfo>, AstError> {
-        let spec = LanguageSpec::for_language(lang);
-        let query = Query::new(&spec.ts_language, spec.query_src)?;
+        let query = Self::cached_query(lang);
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
 
         let idx_fn_item = query.capture_index_for_name("fn.item");
         let idx_fn_vis = query.capture_index_for_name("fn.vis");
@@ -566,11 +598,15 @@ impl AstEngine {
     ) -> Result<SymbolSkeleton, AstError> {
         let spec = LanguageSpec::for_language(lang);
         let tree = self.parse(source, lang)?;
-        let symbols = self.extract_symbols(file_path, source, lang)?;
+        let symbols: Vec<Symbol> = self
+            .extract_from_tree(file_path, source, lang, &tree, false)?
+            .into_iter()
+            .map(|info| info.symbol)
+            .collect();
 
-        let query = Query::new(&spec.ts_language, spec.query_src)?;
+        let query = Self::cached_query(lang);
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
 
         let idx_fn_item = query.capture_index_for_name("fn.item");
         let idx_fn_vis = query.capture_index_for_name("fn.vis");
