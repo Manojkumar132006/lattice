@@ -1,6 +1,9 @@
 pub mod telemetry;
 
-use lt_ast::{detect_language, extract_token_slice, semantic_diff_file, AstEngine};
+use lt_ast::{
+    detect_language, extract_ranked_token_slice, extract_token_slice, semantic_diff_file,
+    AstEngine, RankedSliceOptions, SliceGraphEdge,
+};
 use lt_core::{DiffKind, Language, ObjectHash, SemVerImpact};
 use lt_sandbox::{verify_workspace, LocalCowBackend};
 use lt_store::{hash_bytes, IndexedSymbol, SymbolIndex, WorkspaceStore};
@@ -10,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use telemetry::{count_bpe_tokens, record_metric, MetricEvent};
 
@@ -60,6 +63,17 @@ impl McpServer {
         }
     }
 
+    /// Returns a deterministic 12-char SHA-256 prefix of the static `tools/list` schema.
+    pub fn tools_schema_hash() -> String {
+        static SCHEMA_HASH: OnceLock<String> = OnceLock::new();
+        SCHEMA_HASH
+            .get_or_init(|| {
+                let bytes = serde_json::to_vec(&Self::tools_list_value()).unwrap_or_default();
+                hash_bytes(&bytes).as_str()[..12].to_string()
+            })
+            .clone()
+    }
+
     /// Checks whether `cache_key` already served the exact same `content_hash`.
     /// When `refresh == false` and it matches, returns a compact reversible stub.
     fn apply_reversible_stub(
@@ -105,6 +119,91 @@ impl McpServer {
         Ok(())
     }
 
+    fn tools_list_value() -> Value {
+        json!({
+            "tools": [
+                {
+                    "name": "lt_workspace_snapshot",
+                    "description": "Record a clean AST+file baseline in the Operation Log before editing. Use instead of raw git/shell state checks; use lt_semantic_diff after edits to inspect symbol changes.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace_id": { "type": "string" },
+                            "message": { "type": "string" }
+                        },
+                        "required": ["workspace_id"]
+                    }
+                },
+                {
+                    "name": "lt_find_symbols",
+                    "description": "Find symbols by keyword/name across the repo without needing file_path. Use instead of raw grep or read_file to locate definitions, line spans, and callers; follow with lt_get_token_slice for full bodies.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer" },
+                            "offset": { "type": "integer" },
+                            "max_tokens": { "type": "integer" }
+                        },
+                        "required": ["query"]
+                    }
+                },
+                {
+                    "name": "lt_get_symbol_skeleton",
+                    "description": "Read a file's AST signatures and structure without bodies. Use instead of raw read_file to inspect a source file at ~80-90% fewer tokens; use lt_get_token_slice when you need one symbol's body.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": { "type": "string" },
+                            "exported_only": { "type": "boolean" },
+                            "refresh": { "type": "boolean" }
+                        },
+                        "required": ["file_path"]
+                    }
+                },
+                {
+                    "name": "lt_get_token_slice",
+                    "description": "Fetch one symbol's full body plus ranked callers and dependencies (file_path optional if unique). Use instead of raw read_file or grep once you know the symbol; use lt_get_symbol_skeleton for a whole file.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": { "type": "string" },
+                            "symbol_name": { "type": "string" },
+                            "workspace_id": { "type": "string" },
+                            "max_tokens": { "type": "integer" },
+                            "refresh": { "type": "boolean" }
+                        },
+                        "required": ["symbol_name"]
+                    }
+                },
+                {
+                    "name": "lt_semantic_diff",
+                    "description": "Compare AST logic changes, SemVer impact, and caller blast radius across a workspace or file pair. Use instead of raw diff/grep or read_file; use lt_workspace_verify to run sandboxed tests.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace_id": { "type": "string" },
+                            "old_file": { "type": "string" },
+                            "new_file": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "lt_workspace_verify",
+                    "description": "Run verification commands in an isolated CoW sandbox and record a PromotionGate. Use instead of raw shell test runs or read_file status checks; use lt_workspace_snapshot first to commit edits.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace_id": { "type": "string" },
+                            "command": { "type": "string" }
+                        },
+                        "required": ["workspace_id"]
+                    }
+                }
+            ]
+        })
+    }
+
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         match req.method.as_str() {
             "notifications/initialized" => None,
@@ -132,86 +231,7 @@ impl McpServer {
             "tools/list" => Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id: req.id,
-                result: Some(json!({
-                    "tools": [
-                        {
-                            "name": "lt_workspace_snapshot",
-                            "description": "IMPORTANT: Call this BEFORE making code edits in an AgentWorkspace to record a clean baseline snapshot in the Operation Log.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "workspace_id": { "type": "string" },
-                                    "message": { "type": "string" }
-                                },
-                                "required": ["workspace_id"]
-                            }
-                        },
-                        {
-                            "name": "lt_find_symbols",
-                            "description": "Searches the persistent Symbol index by keyword or symbol name without needing file_path upfront. Returns paginated, token-bounded digests with file paths, 1-based line spans, signatures, and immediate caller/callee counts.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "query": { "type": "string" },
-                                    "limit": { "type": "integer" },
-                                    "offset": { "type": "integer" },
-                                    "max_tokens": { "type": "integer" }
-                                },
-                                "required": ["query"]
-                            }
-                        },
-                        {
-                            "name": "lt_get_symbol_skeleton",
-                            "description": "Extracts high-density symbol skeletons from a source file, stripping bodies to minimize tokens. Returns a reversible stub when unchanged unless refresh=true.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "file_path": { "type": "string" },
-                                    "exported_only": { "type": "boolean" },
-                                    "refresh": { "type": "boolean" }
-                                },
-                                "required": ["file_path"]
-                            }
-                        },
-                        {
-                            "name": "lt_get_token_slice",
-                            "description": "Extracts a targeted token slice containing one symbol's body, its callers, and exported file signatures. file_path is optional when symbol_name uniquely resolves via the persistent index. Returns a reversible stub when unchanged unless refresh=true.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "file_path": { "type": "string" },
-                                    "symbol_name": { "type": "string" },
-                                    "refresh": { "type": "boolean" }
-                                },
-                                "required": ["symbol_name"]
-                            }
-                        },
-                        {
-                            "name": "lt_semantic_diff",
-                            "description": "Returns symbol-level AST logic diffs, SemVer impact, and caller blast radius.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "workspace_id": { "type": "string" },
-                                    "old_file": { "type": "string" },
-                                    "new_file": { "type": "string" }
-                                }
-                            }
-                        },
-                        {
-                            "name": "lt_workspace_verify",
-                            "description": "Verifies an AgentWorkspace inside an isolated CoW sandbox and records a cryptographic PromotionGate in the Operation Log.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "workspace_id": { "type": "string" },
-                                    "command": { "type": "string" }
-                                },
-                                "required": ["workspace_id"]
-                            }
-                        }
-                    ]
-                })),
+                result: Some(Self::tools_list_value()),
                 error: None,
             }),
             "tools/call" => Some(self.handle_tool_call(req.id, req.params)),
@@ -303,7 +323,7 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .ok_or("Missing required argument: query")?;
+            .ok_or("Missing or empty required argument `query`. Pass a non-empty `query` keyword or symbol name to `lt_find_symbols`.")?;
 
         let limit = args
             .get("limit")
@@ -356,6 +376,9 @@ impl McpServer {
                     served_tokens,
                     saved_tokens: 0,
                     latency_ms: start.elapsed().as_millis() as u64,
+                    schema_hash: Self::tools_schema_hash(),
+                    prefix_stable: true,
+                    cache_hit_eligible: true,
                 },
             );
             return Ok(output);
@@ -469,6 +492,9 @@ impl McpServer {
                 served_tokens,
                 saved_tokens,
                 latency_ms: start.elapsed().as_millis() as u64,
+                schema_hash: Self::tools_schema_hash(),
+                prefix_stable: true,
+                cache_hit_eligible: true,
             },
         );
 
@@ -480,7 +506,9 @@ impl McpServer {
         let ws_id = args
             .get("workspace_id")
             .and_then(|v| v.as_str())
-            .ok_or("Missing required argument: workspace_id")?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing or empty required argument `workspace_id`. Pass `workspace_id` to `lt_workspace_snapshot` (e.g. \"dev\").")?;
         let message = args
             .get("message")
             .and_then(|v| v.as_str())
@@ -501,6 +529,9 @@ impl McpServer {
                 served_tokens: 0,
                 saved_tokens: 0,
                 latency_ms: start.elapsed().as_millis() as u64,
+                schema_hash: Self::tools_schema_hash(),
+                prefix_stable: true,
+                cache_hit_eligible: false,
             },
         );
 
@@ -517,7 +548,9 @@ impl McpServer {
         let file_path = args
             .get("file_path")
             .and_then(|v| v.as_str())
-            .ok_or("Missing required argument: file_path")?;
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or("Missing or empty required argument `file_path` for `lt_get_symbol_skeleton`. Call `lt_find_symbols(query: ...)` first to locate the file path instead of using read_file/grep.")?;
         let exported_only = args
             .get("exported_only")
             .and_then(|v| v.as_bool())
@@ -528,8 +561,12 @@ impl McpServer {
             .unwrap_or(false);
 
         let full_path = self.resolve_path(file_path);
-        let source = fs::read_to_string(&full_path)
-            .map_err(|e| format!("Failed to read '{}': {e}", full_path.display()))?;
+        let source = fs::read_to_string(&full_path).map_err(|e| {
+            format!(
+                "Failed to read '{}' ({e}). Call `lt_find_symbols(query: ...)` to discover valid file paths instead of raw read_file/grep.",
+                full_path.display()
+            )
+        })?;
         let lang = detect_language(file_path).unwrap_or(Language::Rust);
 
         let engine = AstEngine::new();
@@ -566,6 +603,9 @@ impl McpServer {
                 served_tokens,
                 saved_tokens,
                 latency_ms: start.elapsed().as_millis() as u64,
+                schema_hash: Self::tools_schema_hash(),
+                prefix_stable: true,
+                cache_hit_eligible: true,
             },
         );
 
@@ -576,7 +616,9 @@ impl McpServer {
         let ws_id = args
             .get("workspace_id")
             .and_then(|v| v.as_str())
-            .ok_or("Missing required argument: workspace_id")?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing or empty required argument `workspace_id` for `lt_workspace_verify`. Pass `workspace_id` (and optionally `command`) to `lt_workspace_verify`.")?;
         let command = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -597,6 +639,9 @@ impl McpServer {
                 served_tokens: 0,
                 saved_tokens: 0,
                 latency_ms: gate.duration_ms,
+                schema_hash: Self::tools_schema_hash(),
+                prefix_stable: true,
+                cache_hit_eligible: false,
             },
         );
 
@@ -626,7 +671,7 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or("Missing required argument: symbol_name")?;
+            .ok_or("Missing or empty required argument `symbol_name` for `lt_get_token_slice`. Call `lt_find_symbols(query: ...)` to discover symbol names, then pass `symbol_name` to `lt_get_token_slice`.")?;
 
         let file_path: String = match args
             .get("file_path")
@@ -670,19 +715,80 @@ impl McpServer {
         };
 
         let full_path = self.resolve_path(&file_path);
-        let source = fs::read_to_string(&full_path)
-            .map_err(|e| format!("Failed to read '{}': {e}", full_path.display()))?;
+        let source = fs::read_to_string(&full_path).map_err(|e| {
+            format!(
+                "Failed to read '{}' ({e}). Call `lt_find_symbols(query: \"{symbol_name}\")` or omit `file_path` on `lt_get_token_slice` to resolve it from the persistent index.",
+                full_path.display()
+            )
+        })?;
         let lang = detect_language(&file_path).unwrap_or(Language::Rust);
 
-        let engine = AstEngine::new();
-        let corpus = [(file_path.as_str(), source.as_str())];
-        let slice = extract_token_slice(&engine, &file_path, &source, symbol_name, lang, &corpus)
-            .map_err(|e| format!("Slice extraction failed: {e}"))?
+        let workspace_id = args
+            .get("workspace_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(100, 8000) as usize);
+
+        let slice = if workspace_id.is_some() || max_tokens.is_some() {
+            let store = self.ensure_symbol_index()?;
+            let index = SymbolIndex::load(store.lt_root());
+            let mut workspace_files = BTreeSet::new();
+            if let Some(ws_id) = workspace_id {
+                if let Ok(ws) = store.get_workspace(ws_id) {
+                    if let (Ok(base_files), Ok(head_files)) = (
+                        store.flatten_tree_files(&ws.base_tree),
+                        store.flatten_tree_files(&ws.head_tree),
+                    ) {
+                        for (path, hash) in &head_files {
+                            if base_files.get(path) != Some(hash) {
+                                workspace_files.insert(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let all_symbols = index.all_symbols();
+            let all_edges: Vec<SliceGraphEdge> = index
+                .all_edges()
+                .into_iter()
+                .map(|e| SliceGraphEdge {
+                    caller_id: e.caller_id,
+                    callee_name: e.callee_name,
+                })
+                .collect();
+            let options = RankedSliceOptions {
+                workspace_files,
+                token_budget: max_tokens,
+                ..RankedSliceOptions::default()
+            };
+            extract_ranked_token_slice(
+                &source,
+                &file_path,
+                symbol_name,
+                &all_symbols,
+                &all_edges,
+                &options,
+            )
             .ok_or_else(|| {
                 format!(
-                    "Symbol '{symbol_name}' not found in '{file_path}'. Call lt_find_symbols(query: \"{symbol_name}\") to locate it."
+                    "Symbol '{symbol_name}' not found in '{file_path}'. Call `lt_find_symbols(query: \"{symbol_name}\")` to locate it."
                 )
-            })?;
+            })?
+        } else {
+            let engine = AstEngine::new();
+            let corpus = [(file_path.as_str(), source.as_str())];
+            extract_token_slice(&engine, &file_path, &source, symbol_name, lang, &corpus)
+                .map_err(|e| format!("Slice extraction failed: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "Symbol '{symbol_name}' not found in '{file_path}'. Call `lt_find_symbols(query: \"{symbol_name}\")` to locate it."
+                    )
+                })?
+        };
 
         let rendered = format!(
             "// Target: {}::{}\n{}\n\n// Callers: {}\n// Exported Siblings:\n{}",
@@ -717,6 +823,9 @@ impl McpServer {
                 served_tokens,
                 saved_tokens,
                 latency_ms: start.elapsed().as_millis() as u64,
+                schema_hash: Self::tools_schema_hash(),
+                prefix_stable: true,
+                cache_hit_eligible: true,
             },
         );
 
@@ -807,7 +916,7 @@ impl McpServer {
             out.push(format!("Overall SemVer Impact: {:?}", report.overall_semver));
             Ok(out.join("\n"))
         } else {
-            Err("Provide either `workspace_id` or `old_file` + `new_file`".to_string())
+            Err("Missing arguments for `lt_semantic_diff`: provide `workspace_id` or both `old_file` and `new_file` to `lt_semantic_diff`.".to_string())
         }
     }
 }

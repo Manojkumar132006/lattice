@@ -325,6 +325,17 @@ impl SymbolIndex {
         edges
     }
 
+    pub fn all_symbols(&self) -> Vec<Symbol> {
+        self.symbols.values().map(|s| s.symbol.clone()).collect()
+    }
+
+    pub fn all_edges(&self) -> Vec<CallEdge> {
+        self.edges_by_caller
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect()
+    }
+
     /// Runs BM25 lexical search across all indexed symbols, returning deterministic ranked hits.
     pub fn search_symbols(&self, query: &str, limit: usize) -> Vec<SymbolSearchHit> {
         if limit == 0 || self.symbols.is_empty() {

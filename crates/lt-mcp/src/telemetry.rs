@@ -22,6 +22,12 @@ pub struct MetricEvent {
     pub served_tokens: usize,
     pub saved_tokens: usize,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub schema_hash: String,
+    #[serde(default)]
+    pub prefix_stable: bool,
+    #[serde(default)]
+    pub cache_hit_eligible: bool,
 }
 
 /// Appends a `MetricEvent` to `<repo_root>/.lt/metrics.jsonl` if `.lt/` exists.

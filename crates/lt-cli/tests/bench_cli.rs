@@ -68,4 +68,31 @@ pub struct Widget {
     assert!(out_metrics.status.success());
     let metrics_stdout = String::from_utf8_lossy(&out_metrics.stdout);
     assert!(metrics_stdout.contains("1000 raw -> 100 served tokens | 900 saved, -90.0%"));
+
+    // 4. `lt metrics` reports KV prefix-cache stability & cache-eligibility signals
+    std::fs::write(
+        lt_dir.join("metrics.jsonl"),
+        concat!(
+            r#"{"tool":"lt_get_symbol_skeleton","target":"src/lib.rs","raw_tokens":1000,"served_tokens":100,"saved_tokens":900,"latency_ms":4,"schema_hash":"abc123def456","prefix_stable":true,"cache_hit_eligible":true}"#,
+            "\n",
+            r#"{"tool":"lt_workspace_snapshot","target":"dev","raw_tokens":0,"served_tokens":0,"saved_tokens":0,"latency_ms":6,"schema_hash":"abc123def456","prefix_stable":true,"cache_hit_eligible":false}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let out_kv = Command::new(bin)
+        .current_dir(dir.path())
+        .arg("metrics")
+        .output()
+        .unwrap();
+    assert!(out_kv.status.success());
+    let kv_stdout = String::from_utf8_lossy(&out_kv.stdout);
+    assert!(
+        kv_stdout.contains("KV Prefix Cache: 1/2 cache-eligible (50.0%) | 2/2 prefix-stable"),
+        "kv_stdout: {kv_stdout}"
+    );
+    assert!(
+        kv_stdout.contains("avg latency: 5.0 ms"),
+        "kv_stdout: {kv_stdout}"
+    );
 }

@@ -255,6 +255,10 @@ pub fn run_metrics(root: &Path) -> anyhow::Result<()> {
     let mut total_calls = 0usize;
     let mut total_raw = 0usize;
     let mut total_served = 0usize;
+    let mut prefix_stable_calls = 0usize;
+    let mut cache_eligible_calls = 0usize;
+    let mut total_latency_ms = 0u64;
+    let mut schema_hashes = std::collections::BTreeSet::new();
     let mut by_tool: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
 
     for line in content.lines() {
@@ -268,6 +272,16 @@ pub fn run_metrics(root: &Path) -> anyhow::Result<()> {
         total_calls += 1;
         total_raw += ev.raw_tokens;
         total_served += ev.served_tokens;
+        if ev.prefix_stable {
+            prefix_stable_calls += 1;
+        }
+        if ev.cache_hit_eligible {
+            cache_eligible_calls += 1;
+        }
+        total_latency_ms += ev.latency_ms;
+        if !ev.schema_hash.is_empty() {
+            schema_hashes.insert(ev.schema_hash);
+        }
         let e = by_tool.entry(ev.tool).or_insert((0, 0, 0));
         e.0 += 1;
         e.1 += ev.raw_tokens;
@@ -285,10 +299,22 @@ pub fn run_metrics(root: &Path) -> anyhow::Result<()> {
     } else {
         0.0
     };
+    let eligible_pct = 100.0 * cache_eligible_calls as f64 / total_calls as f64;
+    let avg_latency_ms = total_latency_ms as f64 / total_calls as f64;
 
     println!(
         "Lattice MCP Session Metrics ({} calls | {} raw -> {} served tokens | {} saved, -{:.1}%)",
         total_calls, total_raw, total_served, saved, pct
+    );
+    println!(
+        "KV Prefix Cache: {}/{} cache-eligible ({:.1}%) | {}/{} prefix-stable | schemas: {} | avg latency: {:.1} ms",
+        cache_eligible_calls,
+        total_calls,
+        eligible_pct,
+        prefix_stable_calls,
+        total_calls,
+        schema_hashes.len(),
+        avg_latency_ms
     );
     for (tool, (calls, raw, served)) in by_tool {
         let t_pct = if raw > 0 {
