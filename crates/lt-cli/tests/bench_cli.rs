@@ -69,3 +69,56 @@ pub struct Widget {
     let metrics_stdout = String::from_utf8_lossy(&out_metrics.stdout);
     assert!(metrics_stdout.contains("1000 raw -> 100 served tokens | 900 saved, -90.0%"));
 }
+
+#[test]
+fn lt_bench_scale_json_and_text_verify_speed_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_lt");
+
+    // 1. `lt bench --scale --scale-files 120 --json`
+    let out_json = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "--scale", "--scale-files", "120", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_json.status.success(),
+        "lt bench --scale --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let stdout = String::from_utf8(out_json.stdout).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["scale_files"].as_u64(), Some(120));
+    assert_eq!(v["incremental_reindexed_files"].as_u64(), Some(1));
+    assert_eq!(v["incremental_gate_ms"].as_f64(), Some(50.0));
+    assert_eq!(v["cow_clone_gate_ms"].as_f64(), Some(1000.0));
+    assert!(v["cold_index_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["incremental_reindex_ms"].as_f64().unwrap() >= 0.0);
+    assert!(v["cow_clone_ms"].as_f64().unwrap() >= 0.0);
+    assert!(v["incremental_gate_passed"].is_boolean());
+    assert!(v["cow_clone_gate_passed"].is_boolean());
+    assert!(v["all_gates_passed"].is_boolean());
+    assert!(v["warm_cache_files"].as_u64().unwrap() > 0);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(v["cow_used"].as_bool(), Some(true));
+        assert!(v["cow_fallback_warning"].is_null());
+    }
+
+    // 2. `lt bench --scale --scale-files 120` (Markdown/text output)
+    let out_text = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "--scale", "--scale-files", "120"])
+        .output()
+        .unwrap();
+    assert!(
+        out_text.status.success(),
+        "lt bench --scale failed: {}",
+        String::from_utf8_lossy(&out_text.stderr)
+    );
+    let text = String::from_utf8_lossy(&out_text.stdout);
+    assert!(text.contains("Scale Speed Gate"));
+    assert!(text.contains("Incremental Re-index"));
+    assert!(text.contains("Warm-Cache CoW Clone"));
+    assert!(text.contains("PASS") || text.contains("FAIL"));
+}

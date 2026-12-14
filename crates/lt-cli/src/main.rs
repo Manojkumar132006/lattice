@@ -85,6 +85,12 @@ enum Commands {
         /// Output machine-readable JSON instead of a Markdown table
         #[arg(long)]
         json: bool,
+        /// Run startup-scale speed-gate benchmark (synthetic 1,000-5,000 file multi-language repo)
+        #[arg(long)]
+        scale: bool,
+        /// Number of synthetic source files to generate for `--scale`
+        #[arg(long, default_value_t = 1500)]
+        scale_files: usize,
     },
     /// Summarize recorded MCP token-savings telemetry from .lt/metrics.jsonl
     Metrics,
@@ -579,9 +585,17 @@ async fn main() -> anyhow::Result<()> {
             let server = McpServer::new();
             server.run_stdio().await?;
         }
-        Commands::Bench { json } => {
-            let root = std::fs::canonicalize(".")?;
-            bench::run_bench(&root, json)?;
+        Commands::Bench {
+            json,
+            scale,
+            scale_files,
+        } => {
+            if scale {
+                bench::run_scale_bench(json, scale_files)?;
+            } else {
+                let root = std::fs::canonicalize(".")?;
+                bench::run_bench(&root, json)?;
+            }
         }
         Commands::Metrics => {
             let root = std::fs::canonicalize(".")?;

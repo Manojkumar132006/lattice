@@ -1,5 +1,6 @@
 use lt_ast::{detect_language, AstEngine};
 use lt_mcp::telemetry::{count_bpe_tokens, MetricEvent};
+use lt_sandbox::{LocalCowBackend, SandboxBackend};
 use lt_store::WorkspaceStore;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -241,6 +242,200 @@ pub fn run_bench(root: &Path, json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", format_markdown(&report));
+    }
+    Ok(())
+}
+
+pub const INCREMENTAL_GATE_MS: f64 = 50.0;
+pub const COW_CLONE_GATE_MS: f64 = 1000.0;
+
+#[derive(Debug, Serialize)]
+pub struct ScaleBenchReport {
+    pub scale_files: usize,
+    pub total_symbols: usize,
+    pub warm_cache_files: usize,
+    pub cold_index_ms: f64,
+    pub incremental_reindex_ms: f64,
+    pub incremental_reindexed_files: usize,
+    pub incremental_gate_ms: f64,
+    pub incremental_gate_passed: bool,
+    pub cow_clone_ms: f64,
+    pub cow_clone_gate_ms: f64,
+    pub cow_clone_gate_passed: bool,
+    pub cow_backend: &'static str,
+    pub cow_used: bool,
+    pub cow_fallback_warning: Option<String>,
+    pub all_gates_passed: bool,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn generate_scale_repo(root: &Path, scale_files: usize) -> anyhow::Result<(PathBuf, usize)> {
+    let mut first_rust_file = None;
+    let langs = ["rs", "ts", "py", "go"];
+
+    for i in 0..scale_files {
+        let lang = langs[i % langs.len()];
+        let bucket = i / 25;
+        let (dir, filename, body) = match lang {
+            "rs" => (
+                root.join("crates").join(format!("mod_{bucket:03}")).join("src"),
+                format!("file_{i:04}.rs"),
+                format!(
+                    "pub fn compute_{i}(x: i32) -> i32 {{\n    let v = helper_{i}(x);\n    v + 1\n}}\n\npub fn helper_{i}(x: i32) -> i32 {{\n    x * 2\n}}\n"
+                ),
+            ),
+            "ts" => (
+                root.join("packages").join(format!("pkg_{bucket:03}")).join("src"),
+                format!("file_{i:04}.ts"),
+                format!(
+                    "export function handle_{i}(n: number): number {{\n  return transform_{i}(n) + 1;\n}}\n\nexport function transform_{i}(n: number): number {{\n  return n * 3;\n}}\n"
+                ),
+            ),
+            "py" => (
+                root.join("services").join(format!("svc_{bucket:03}")),
+                format!("file_{i:04}.py"),
+                format!(
+                    "def process_{i}(val: int) -> int:\n    return normalize_{i}(val) + 1\n\ndef normalize_{i}(val: int) -> int:\n    return val * 2\n"
+                ),
+            ),
+            _ => (
+                root.join("cmd").join(format!("svc_{bucket:03}")),
+                format!("file_{i:04}.go"),
+                format!(
+                    "package svc\n\nfunc Run{i}(x int) int {{\n\treturn step{i}(x) + 1\n}}\n\nfunc step{i}(x int) int {{\n\treturn x * 2\n}}\n"
+                ),
+            ),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let full = dir.join(filename);
+        std::fs::write(&full, body)?;
+        if first_rust_file.is_none() && lang == "rs" {
+            first_rust_file = Some(full);
+        }
+    }
+
+    // Create warm build caches (`target/` and `node_modules/`)
+    let target_deps = root.join("target").join("debug").join("deps");
+    std::fs::create_dir_all(&target_deps)?;
+    let rlib_payload = vec![b'A'; 4096];
+    let mut warm_cache_files = 0usize;
+    for i in 0..100 {
+        std::fs::write(target_deps.join(format!("libcrate_{i:03}.rlib")), &rlib_payload)?;
+        warm_cache_files += 1;
+    }
+
+    let js_payload = b"module.exports = function(x) { return x + 1; };\n";
+    for i in 0..100 {
+        let pkg_dir = root.join("node_modules").join(format!("pkg_{i:03}"));
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("index.js"), js_payload)?;
+        warm_cache_files += 1;
+    }
+
+    let target_edit_file = first_rust_file.unwrap_or_else(|| root.join("crates/mod_000/src/file_0000.rs"));
+    Ok((target_edit_file, warm_cache_files))
+}
+
+pub fn compute_scale_bench_report(scale_files: usize) -> anyhow::Result<ScaleBenchReport> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    std::fs::create_dir_all(&lt_dir)?;
+
+    let (edit_file, warm_cache_files) = generate_scale_repo(root, scale_files)?;
+
+    // 1. Cold index (CAS + Stat Cache + persistent SymbolIndex)
+    let t_cold = Instant::now();
+    let store = WorkspaceStore::open(&lt_dir)?;
+    let ws = store.create_workspace(root, "scale-agent", Some("scale-ws"))?;
+    let cold_index_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    let total_symbols = store.index_stats()?.symbols_count;
+
+    // 2. Incremental single-file re-index (<50 ms gate)
+    let mut updated = std::fs::read_to_string(&edit_file)?;
+    updated.push_str("\npub fn incremental_hot_patch(v: i32) -> i32 { v + 42 }\n");
+    std::fs::write(&edit_file, updated)?;
+
+    let t_inc = Instant::now();
+    let _ = store.snapshot_directory(root)?;
+    let incremental_reindex_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+    let incremental_reindexed_files = store.index_stats()?.last_update.reindexed_files;
+    let ws_after = store.record_snapshot(root, &ws.workspace_id, "incremental edit")?;
+
+    // 3. Warm-cache CoW clone (<1 s gate)
+    let backend = LocalCowBackend::new();
+    let sandbox_root = lt_dir.join("sandboxes");
+    let t_cow = Instant::now();
+    let handle = backend.materialize(&store, &ws_after, root, &sandbox_root)?;
+    let cow_clone_ms = t_cow.elapsed().as_secs_f64() * 1000.0;
+    let cow_used = handle.cow_used;
+    let cow_fallback_warning = handle.fallback_warning.clone();
+    let cow_backend = handle.backend_name;
+    backend.teardown(handle)?;
+
+    let incremental_gate_passed = incremental_reindex_ms < INCREMENTAL_GATE_MS;
+    let cow_clone_gate_passed = cow_clone_ms < COW_CLONE_GATE_MS && cow_used;
+    let all_gates_passed = incremental_gate_passed && cow_clone_gate_passed;
+
+    Ok(ScaleBenchReport {
+        scale_files,
+        total_symbols,
+        warm_cache_files,
+        cold_index_ms: round2(cold_index_ms),
+        incremental_reindex_ms: round2(incremental_reindex_ms),
+        incremental_reindexed_files,
+        incremental_gate_ms: INCREMENTAL_GATE_MS,
+        incremental_gate_passed,
+        cow_clone_ms: round2(cow_clone_ms),
+        cow_clone_gate_ms: COW_CLONE_GATE_MS,
+        cow_clone_gate_passed,
+        cow_backend,
+        cow_used,
+        cow_fallback_warning,
+        all_gates_passed,
+    })
+}
+
+pub fn format_scale_markdown(r: &ScaleBenchReport) -> String {
+    let inc_status = if r.incremental_gate_passed { "PASS" } else { "FAIL" };
+    let cow_status = if r.cow_clone_gate_passed { "PASS" } else { "FAIL" };
+    let overall = if r.all_gates_passed { "PASS" } else { "FAIL" };
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Lattice Scale Speed Gate (**{} files**, **{} symbols**, **{} warm cache files**):\n\n",
+        r.scale_files, r.total_symbols, r.warm_cache_files
+    ));
+    out.push_str("| Metric | Measured | Gate | Status |\n");
+    out.push_str("|---|---:|---:|---|\n");
+    out.push_str(&format!(
+        "| Cold Index (CAS + AST + BM25) | {:.2} ms | - | INFO |\n",
+        r.cold_index_ms
+    ));
+    out.push_str(&format!(
+        "| Incremental Re-index ({} file) | {:.2} ms | < {:.0} ms | **{}** |\n",
+        r.incremental_reindexed_files, r.incremental_reindex_ms, r.incremental_gate_ms, inc_status
+    ));
+    out.push_str(&format!(
+        "| Warm-Cache CoW Clone (`{}`) | {:.2} ms | < {:.0} ms | **{}** |\n",
+        r.cow_backend, r.cow_clone_ms, r.cow_clone_gate_ms, cow_status
+    ));
+    if let Some(ref warn) = r.cow_fallback_warning {
+        out.push_str(&format!("\n> WARNING: {warn}\n"));
+    }
+    out.push_str(&format!("\n**Overall Speed Gate:** **{overall}**\n"));
+    out
+}
+
+pub fn run_scale_bench(json: bool, scale_files: usize) -> anyhow::Result<()> {
+    let report = compute_scale_bench_report(scale_files)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_scale_markdown(&report));
     }
     Ok(())
 }

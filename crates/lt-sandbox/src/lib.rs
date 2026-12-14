@@ -17,6 +17,19 @@ pub enum SandboxError {
 
     #[error("sandbox backend '{0}' is unavailable on this host")]
     BackendUnavailable(&'static str),
+
+    #[error("copy-on-write cloning unavailable ({reason}); refusing silent byte-copy fallback")]
+    CowUnavailable { reason: String },
+}
+
+/// Summary of a Copy-on-Write directory or workspace materialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowCloneReport {
+    pub files_cloned: usize,
+    pub cow_files: usize,
+    pub fallback_files: usize,
+    pub used_cow: bool,
+    pub fallback_warning: Option<String>,
 }
 
 /// Handle to a materialized ephemeral sandbox on disk.
@@ -25,6 +38,8 @@ pub struct SandboxHandle {
     pub sandbox_id: String,
     pub root_dir: PathBuf,
     pub backend_name: &'static str,
+    pub cow_used: bool,
+    pub fallback_warning: Option<String>,
 }
 
 /// Output captured from executing a verification command inside a sandbox.
@@ -57,13 +72,242 @@ pub trait SandboxBackend {
     fn teardown(&self, handle: SandboxHandle) -> Result<(), SandboxError>;
 }
 
+/// Attempts a native CoW file clone (`clonefile(2)` on macOS APFS, `FICLONE` on Linux).
+/// Returns `Ok(true)` if native CoW succeeded, or `Err(reason)` if CoW is unavailable.
+fn try_native_cow_file(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        extern "C" {
+            fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+        }
+
+        let c_src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|e| format!("invalid source path: {e}"))?;
+        let c_dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|e| format!("invalid destination path: {e}"))?;
+
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings.
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        return Err(format!("APFS clonefile failed: {err}"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::raw::{c_int, c_ulong};
+        use std::os::unix::io::AsRawFd;
+
+        // `<linux/fs.h>` `_IOW(0x94, 9, int)` = 0x40049409
+        const FICLONE: c_ulong = 0x4004_9409;
+        extern "C" {
+            fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        }
+
+        let src_file = fs::File::open(src).map_err(|e| format!("open src failed: {e}"))?;
+        let dst_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| format!("create dst failed: {e}"))?;
+
+        // SAFETY: Both file descriptors are valid open files for the duration of the ioctl.
+        let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        return Err(format!("Linux FICLONE ioctl failed: {err}"));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        Err("native CoW cloning is not supported on this operating system".to_string())
+    }
+}
+
+/// Clones a single file using native CoW when available, or falls back to byte copy
+/// when `allow_fallback` is true. Returns `(used_cow, fallback_reason)`.
+pub fn clone_file_cow_with_options(
+    src: &Path,
+    dst: &Path,
+    allow_fallback: bool,
+    force_fallback: bool,
+) -> Result<(bool, Option<String>), SandboxError> {
+    if !force_fallback {
+        match try_native_cow_file(src, dst) {
+            Ok(()) => return Ok((true, None)),
+            Err(reason) => {
+                if !allow_fallback {
+                    return Err(SandboxError::CowUnavailable { reason });
+                }
+                fs::copy(src, dst)?;
+                return Ok((
+                    false,
+                    Some(format!(
+                        "CoW clone unavailable ({reason}); fell back to full byte copy"
+                    )),
+                ));
+            }
+        }
+    }
+
+    let reason = "CoW disabled by fallback mode".to_string();
+    if !allow_fallback {
+        return Err(SandboxError::CowUnavailable { reason });
+    }
+    fs::copy(src, dst)?;
+    Ok((
+        false,
+        Some(format!(
+            "CoW clone unavailable ({reason}); fell back to full byte copy"
+        )),
+    ))
+}
+
+/// Recursively clones `src` directory into `dst` using native CoW per file.
+/// Surfaces an explicit warning if any file fell back to full byte copy, or errors
+/// with `SandboxError::CowUnavailable` if `allow_fallback` is false.
+pub fn clone_dir_cow_with_options(
+    src: &Path,
+    dst: &Path,
+    allow_fallback: bool,
+    force_fallback: bool,
+) -> Result<CowCloneReport, SandboxError> {
+    let mut files_cloned = 0usize;
+    let mut cow_files = 0usize;
+    let mut fallback_files = 0usize;
+    let mut first_warning: Option<String> = None;
+
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        fs::create_dir_all(&cur_dst)?;
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            let target_path = cur_dst.join(entry.file_name());
+            let file_type = meta.file_type();
+
+            if file_type.is_symlink() {
+                #[cfg(unix)]
+                {
+                    let link_target = fs::read_link(entry.path())?;
+                    std::os::unix::fs::symlink(link_target, &target_path)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    if entry.path().is_dir() {
+                        stack.push((entry.path(), target_path));
+                    } else {
+                        let (used_cow, warn) = clone_file_cow_with_options(
+                            &entry.path(),
+                            &target_path,
+                            allow_fallback,
+                            force_fallback,
+                        )?;
+                        files_cloned += 1;
+                        if used_cow {
+                            cow_files += 1;
+                        } else {
+                            fallback_files += 1;
+                            if first_warning.is_none() {
+                                first_warning = warn;
+                            }
+                        }
+                    }
+                }
+            } else if file_type.is_dir() {
+                stack.push((entry.path(), target_path));
+            } else if file_type.is_file() {
+                let (used_cow, warn) = clone_file_cow_with_options(
+                    &entry.path(),
+                    &target_path,
+                    allow_fallback,
+                    force_fallback,
+                )?;
+                files_cloned += 1;
+                if used_cow {
+                    cow_files += 1;
+                } else {
+                    fallback_files += 1;
+                    if first_warning.is_none() {
+                        first_warning = warn;
+                    }
+                }
+            }
+        }
+    }
+
+    let used_cow = fallback_files == 0 && !force_fallback;
+    if let Some(ref warn) = first_warning {
+        eprintln!("WARNING: lt-sandbox: {warn} (copied {fallback_files} file(s))");
+    }
+
+    Ok(CowCloneReport {
+        files_cloned,
+        cow_files,
+        fallback_files,
+        used_cow,
+        fallback_warning: first_warning,
+    })
+}
+
+/// Convenience wrapper for `clone_dir_cow_with_options(src, dst, allow_fallback, false)`.
+pub fn clone_dir_cow(
+    src: &Path,
+    dst: &Path,
+    allow_fallback: bool,
+) -> Result<CowCloneReport, SandboxError> {
+    clone_dir_cow_with_options(src, dst, allow_fallback, false)
+}
+
 /// Local Copy-on-Write / CAS-materialized sandbox backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalCowBackend;
+#[derive(Debug, Clone, Copy)]
+pub struct LocalCowBackend {
+    pub allow_fallback: bool,
+    pub force_fallback: bool,
+}
+
+impl Default for LocalCowBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl LocalCowBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            allow_fallback: true,
+            force_fallback: false,
+        }
+    }
+
+    /// Requires native CoW cloning and fails with `SandboxError::CowUnavailable`
+    /// instead of falling back to full byte copy.
+    pub fn strict_cow() -> Self {
+        Self {
+            allow_fallback: false,
+            force_fallback: false,
+        }
+    }
+
+    /// Simulates an environment where CoW is unavailable and forces the explicit
+    /// byte-copy fallback path with warning diagnostics.
+    pub fn with_copy_fallback() -> Self {
+        Self {
+            allow_fallback: true,
+            force_fallback: true,
+        }
     }
 }
 
@@ -99,30 +343,72 @@ impl SandboxBackend for LocalCowBackend {
         let root_dir = sandbox_root.join(&sandbox_id);
         fs::create_dir_all(&root_dir)?;
 
+        let mut any_fallback = self.force_fallback;
+        let mut fallback_warning: Option<String> = None;
+
         let files = store.flatten_tree_files(&workspace.head_tree)?;
         for (rel_path, blob_hash) in files {
             let dest = root_dir.join(&rel_path);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if let Ok(cas_path) = store.cas().object_file_path(&blob_hash) {
+                if cas_path.exists() {
+                    let (used_cow, warn) = clone_file_cow_with_options(
+                        &cas_path,
+                        &dest,
+                        self.allow_fallback,
+                        self.force_fallback,
+                    )?;
+                    if !used_cow {
+                        any_fallback = true;
+                        if fallback_warning.is_none() {
+                            fallback_warning = warn;
+                        }
+                    }
+                    continue;
+                }
+            }
             let bytes = store.cas().get(&blob_hash)?;
             fs::write(dest, bytes)?;
         }
 
-        // Reuse compiled build cache if `target` exists in source_root (symlinked so teardown never deletes source_root/target).
-        #[cfg(unix)]
-        {
-            let target_src = source_root.join("target");
-            let target_dst = root_dir.join("target");
-            if target_src.exists() && !target_dst.exists() {
-                let _ = std::os::unix::fs::symlink(target_src, target_dst);
+        // CoW-clone warm build caches (`target/`, `node_modules/`) so concurrent agents
+        // get instant isolated build directories without lock contention or silent copies.
+        for cache_dir in ["target", "node_modules"] {
+            let cache_src = source_root.join(cache_dir);
+            let cache_dst = root_dir.join(cache_dir);
+            if cache_src.is_dir() && !cache_dst.exists() {
+                let report = clone_dir_cow_with_options(
+                    &cache_src,
+                    &cache_dst,
+                    self.allow_fallback,
+                    self.force_fallback,
+                )?;
+                if !report.used_cow {
+                    any_fallback = true;
+                    if fallback_warning.is_none() {
+                        fallback_warning = report.fallback_warning;
+                    }
+                }
             }
+        }
+
+        if any_fallback && fallback_warning.is_none() {
+            fallback_warning = Some(
+                "CoW clone unavailable; fell back to full byte copy".to_string(),
+            );
+        }
+        if let Some(ref warn) = fallback_warning {
+            eprintln!("WARNING: lt-sandbox ({}): {warn}", self.name());
         }
 
         Ok(SandboxHandle {
             sandbox_id,
             root_dir,
             backend_name: self.name(),
+            cow_used: !any_fallback,
+            fallback_warning,
         })
     }
 
