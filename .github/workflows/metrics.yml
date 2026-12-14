@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -56,12 +57,22 @@ jobs:
                   p.write_text(updated)
           PY
 
-      - name: Commit updated metrics if changed
+      - name: Open or update metrics PR if changed
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md docs/benchmarks/README.md
           if ! git diff --cached --quiet; then
-            git commit -m "chore(metrics): update live Lattice benchmark table [skip ci]"
-            git push
+            git checkout -B chore/live-metrics
+            git commit -m "chore(metrics): update live Lattice benchmark table"
+            git push --force-with-lease origin chore/live-metrics
+            if [ -z "$(gh pr list --head chore/live-metrics --state open --json number --jq '.[0].number')" ]; then
+              gh pr create \
+                --base main \
+                --head chore/live-metrics \
+                --title "chore(metrics): update live Lattice benchmark table" \
+                --body "Automated \`lt bench\` update from **Live Lattice Metrics**."
+            fi
           fi
