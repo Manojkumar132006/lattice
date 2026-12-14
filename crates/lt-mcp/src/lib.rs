@@ -40,6 +40,7 @@ pub struct McpServer {
     /// Tracks previously served outputs (`cache_key -> SHA-256`) so unchanged
     /// repeat calls emit compact reversible stubs (KV prefix-cache preservation).
     served_cache: Mutex<BTreeMap<String, ObjectHash>>,
+    initial_schema_hash: String,
 }
 
 impl Default for McpServer {
@@ -53,6 +54,7 @@ impl McpServer {
         Self {
             repo_root: PathBuf::from("."),
             served_cache: Mutex::new(BTreeMap::new()),
+            initial_schema_hash: Self::tools_schema_hash(),
         }
     }
 
@@ -60,6 +62,7 @@ impl McpServer {
         Self {
             repo_root: repo_root.as_ref().to_path_buf(),
             served_cache: Mutex::new(BTreeMap::new()),
+            initial_schema_hash: Self::tools_schema_hash(),
         }
     }
 
@@ -94,6 +97,47 @@ impl McpServer {
         }
         cache.insert(cache_key.to_string(), content_hash);
         (full_output, false)
+    }
+
+    fn record_tool_metric(
+        &self,
+        tool: &str,
+        target: String,
+        raw_tokens: usize,
+        served_tokens: usize,
+        latency_ms: u64,
+        cache_hit_eligible: bool,
+    ) {
+        let schema_hash = Self::tools_schema_hash();
+        let prefix_stable = schema_hash == self.initial_schema_hash;
+        record_metric(
+            &self.repo_root,
+            &MetricEvent {
+                tool: tool.to_string(),
+                target,
+                raw_tokens,
+                served_tokens,
+                saved_tokens: raw_tokens.saturating_sub(served_tokens),
+                latency_ms,
+                schema_hash,
+                prefix_stable,
+                cache_hit_eligible,
+            },
+        );
+    }
+
+    fn format_truncated_list(items: &[String], limit: usize) -> String {
+        if items.is_empty() {
+            "none".to_string()
+        } else if items.len() > limit {
+            format!(
+                "{}, ... (+{} more)",
+                items[..limit].join(", "),
+                items.len() - limit
+            )
+        } else {
+            items.join(", ")
+        }
     }
 
     /// Runs a stdio-based JSON-RPC MCP server loop.
@@ -367,19 +411,13 @@ impl McpServer {
                 )
             };
             let served_tokens = count_bpe_tokens(&output);
-            record_metric(
-                &self.repo_root,
-                &MetricEvent {
-                    tool: "lt_find_symbols".to_string(),
-                    target: query.to_string(),
-                    raw_tokens: 0,
-                    served_tokens,
-                    saved_tokens: 0,
-                    latency_ms: start.elapsed().as_millis() as u64,
-                    schema_hash: Self::tools_schema_hash(),
-                    prefix_stable: true,
-                    cache_hit_eligible: true,
-                },
+            self.record_tool_metric(
+                "lt_find_symbols",
+                query.to_string(),
+                0,
+                served_tokens,
+                start.elapsed().as_millis() as u64,
+                false,
             );
             return Ok(output);
         }
@@ -395,29 +433,15 @@ impl McpServer {
             let callers = index.find_callers(&entry.symbol.name);
             let callees = index.find_callees(&entry.symbol.id);
 
-            let top_callers: Vec<String> = callers
+            let caller_labels: Vec<String> = callers
                 .iter()
-                .take(5)
                 .map(|c| format!("{}::{}", c.caller_file, c.caller_name))
                 .collect();
-            let top_callees: Vec<String> =
-                callees.iter().take(5).map(|c| c.callee_name.clone()).collect();
+            let callee_labels: Vec<String> =
+                callees.iter().map(|c| c.callee_name.clone()).collect();
 
-            let callers_summary = if callers.is_empty() {
-                "none".to_string()
-            } else if callers.len() > 5 {
-                format!("{}, ... (+{} more)", top_callers.join(", "), callers.len() - 5)
-            } else {
-                top_callers.join(", ")
-            };
-
-            let callees_summary = if callees.is_empty() {
-                "none".to_string()
-            } else if callees.len() > 5 {
-                format!("{}, ... (+{} more)", top_callees.join(", "), callees.len() - 5)
-            } else {
-                top_callees.join(", ")
-            };
+            let callers_summary = Self::format_truncated_list(&caller_labels, 5);
+            let callees_summary = Self::format_truncated_list(&callee_labels, 5);
 
             let sig_single_line = entry
                 .symbol
@@ -481,21 +505,13 @@ impl McpServer {
             .map(|src| count_bpe_tokens(&src))
             .sum();
         let served_tokens = count_bpe_tokens(&output);
-        let saved_tokens = raw_tokens.saturating_sub(served_tokens);
-
-        record_metric(
-            &self.repo_root,
-            &MetricEvent {
-                tool: "lt_find_symbols".to_string(),
-                target: query.to_string(),
-                raw_tokens,
-                served_tokens,
-                saved_tokens,
-                latency_ms: start.elapsed().as_millis() as u64,
-                schema_hash: Self::tools_schema_hash(),
-                prefix_stable: true,
-                cache_hit_eligible: true,
-            },
+        self.record_tool_metric(
+            "lt_find_symbols",
+            query.to_string(),
+            raw_tokens,
+            served_tokens,
+            start.elapsed().as_millis() as u64,
+            true,
         );
 
         Ok(output)
@@ -520,19 +536,13 @@ impl McpServer {
             .record_snapshot(&self.repo_root, ws_id, message)
             .map_err(|e| format!("Snapshot failed: {e}"))?;
 
-        record_metric(
-            &self.repo_root,
-            &MetricEvent {
-                tool: "lt_workspace_snapshot".to_string(),
-                target: ws_id.to_string(),
-                raw_tokens: 0,
-                served_tokens: 0,
-                saved_tokens: 0,
-                latency_ms: start.elapsed().as_millis() as u64,
-                schema_hash: Self::tools_schema_hash(),
-                prefix_stable: true,
-                cache_hit_eligible: false,
-            },
+        self.record_tool_metric(
+            "lt_workspace_snapshot",
+            ws_id.to_string(),
+            0,
+            0,
+            start.elapsed().as_millis() as u64,
+            false,
         );
 
         Ok(format!(
@@ -592,21 +602,14 @@ impl McpServer {
         } else {
             skel_tokens
         };
-        let saved_tokens = raw_tokens.saturating_sub(served_tokens);
 
-        record_metric(
-            &self.repo_root,
-            &MetricEvent {
-                tool: "lt_get_symbol_skeleton".to_string(),
-                target: file_path.to_string(),
-                raw_tokens,
-                served_tokens,
-                saved_tokens,
-                latency_ms: start.elapsed().as_millis() as u64,
-                schema_hash: Self::tools_schema_hash(),
-                prefix_stable: true,
-                cache_hit_eligible: true,
-            },
+        self.record_tool_metric(
+            "lt_get_symbol_skeleton",
+            file_path.to_string(),
+            raw_tokens,
+            served_tokens,
+            start.elapsed().as_millis() as u64,
+            true,
         );
 
         Ok(output)
@@ -630,19 +633,13 @@ impl McpServer {
         let (gate, res) = verify_workspace(&store, &backend, &self.repo_root, ws_id, command)
             .map_err(|e| format!("Verification failed: {e}"))?;
 
-        record_metric(
-            &self.repo_root,
-            &MetricEvent {
-                tool: "lt_workspace_verify".to_string(),
-                target: ws_id.to_string(),
-                raw_tokens: 0,
-                served_tokens: 0,
-                saved_tokens: 0,
-                latency_ms: gate.duration_ms,
-                schema_hash: Self::tools_schema_hash(),
-                prefix_stable: true,
-                cache_hit_eligible: false,
-            },
+        self.record_tool_metric(
+            "lt_workspace_verify",
+            ws_id.to_string(),
+            0,
+            0,
+            gate.duration_ms,
+            false,
         );
 
         if gate.passed {
@@ -695,19 +692,13 @@ impl McpServer {
                     n => {
                         let candidates: Vec<String> = hits
                             .iter()
-                            .take(5)
                             .map(|h| {
                                 format!("{}:{}-{}", h.symbol.file_path, h.start_line, h.end_line)
                             })
                             .collect();
-                        let suffix = if n > 5 {
-                            format!(", ... (+{} more)", n - 5)
-                        } else {
-                            String::new()
-                        };
                         return Err(format!(
-                            "Ambiguous symbol '{symbol_name}' found in {n} locations ({}{suffix}). Pass `file_path` to lt_get_token_slice or call lt_find_symbols(query: \"{symbol_name}\") to inspect callers/callees.",
-                            candidates.join(", ")
+                            "Ambiguous symbol '{symbol_name}' found in {n} locations ({}). Pass `file_path` to lt_get_token_slice or call lt_find_symbols(query: \"{symbol_name}\") to inspect callers/callees.",
+                            Self::format_truncated_list(&candidates, 5)
                         ));
                     }
                 }
@@ -731,11 +722,15 @@ impl McpServer {
         let max_tokens = args
             .get("max_tokens")
             .and_then(|v| v.as_u64())
-            .map(|n| n.clamp(100, 8000) as usize);
+            .map(|n| n.clamp(100, 8000) as usize)
+            .unwrap_or(2000);
 
-        let slice = if workspace_id.is_some() || max_tokens.is_some() {
-            let store = self.ensure_symbol_index()?;
-            let index = SymbolIndex::load(store.lt_root());
+        let store = self.ensure_symbol_index()?;
+        let index = SymbolIndex::load(store.lt_root());
+        let all_symbols = index.all_symbols();
+        let file_in_index = all_symbols.iter().any(|s| s.file_path == file_path);
+
+        let slice = if file_in_index {
             let mut workspace_files = BTreeSet::new();
             if let Some(ws_id) = workspace_id {
                 if let Ok(ws) = store.get_workspace(ws_id) {
@@ -751,7 +746,6 @@ impl McpServer {
                     }
                 }
             }
-            let all_symbols = index.all_symbols();
             let all_edges: Vec<SliceGraphEdge> = index
                 .all_edges()
                 .into_iter()
@@ -762,7 +756,7 @@ impl McpServer {
                 .collect();
             let options = RankedSliceOptions {
                 workspace_files,
-                token_budget: max_tokens,
+                token_budget: Some(max_tokens),
                 ..RankedSliceOptions::default()
             };
             extract_ranked_token_slice(
@@ -773,22 +767,17 @@ impl McpServer {
                 &all_edges,
                 &options,
             )
-            .ok_or_else(|| {
-                format!(
-                    "Symbol '{symbol_name}' not found in '{file_path}'. Call `lt_find_symbols(query: \"{symbol_name}\")` to locate it."
-                )
-            })?
         } else {
             let engine = AstEngine::new();
             let corpus = [(file_path.as_str(), source.as_str())];
             extract_token_slice(&engine, &file_path, &source, symbol_name, lang, &corpus)
                 .map_err(|e| format!("Slice extraction failed: {e}"))?
-                .ok_or_else(|| {
-                    format!(
-                        "Symbol '{symbol_name}' not found in '{file_path}'. Call `lt_find_symbols(query: \"{symbol_name}\")` to locate it."
-                    )
-                })?
-        };
+        }
+        .ok_or_else(|| {
+            format!(
+                "Symbol '{symbol_name}' not found in '{file_path}'. Call `lt_find_symbols(query: \"{symbol_name}\")` to locate it."
+            )
+        })?;
 
         let rendered = format!(
             "// Target: {}::{}\n{}\n\n// Callers: {}\n// Exported Siblings:\n{}",
@@ -812,27 +801,21 @@ impl McpServer {
 
         let raw_tokens = count_bpe_tokens(&source);
         let served_tokens = count_bpe_tokens(&output);
-        let saved_tokens = raw_tokens.saturating_sub(served_tokens);
 
-        record_metric(
-            &self.repo_root,
-            &MetricEvent {
-                tool: "lt_get_token_slice".to_string(),
-                target: format!("{file_path}::{symbol_name}"),
-                raw_tokens,
-                served_tokens,
-                saved_tokens,
-                latency_ms: start.elapsed().as_millis() as u64,
-                schema_hash: Self::tools_schema_hash(),
-                prefix_stable: true,
-                cache_hit_eligible: true,
-            },
+        self.record_tool_metric(
+            "lt_get_token_slice",
+            format!("{file_path}::{symbol_name}"),
+            raw_tokens,
+            served_tokens,
+            start.elapsed().as_millis() as u64,
+            true,
         );
 
         Ok(output)
     }
 
     fn tool_semantic_diff(&self, args: &Value) -> Result<String, String> {
+        let start = Instant::now();
         let engine = AstEngine::new();
         if let Some(ws_id) = args.get("workspace_id").and_then(|v| v.as_str()) {
             let store = WorkspaceStore::open(self.repo_root.join(".lt"))
@@ -853,6 +836,7 @@ impl McpServer {
 
             let mut lines = Vec::new();
             let mut overall = SemVerImpact::None;
+            let mut raw_tokens = 0usize;
             for path in all_paths {
                 let Some(lang) = detect_language(&path) else {
                     continue;
@@ -874,6 +858,7 @@ impl McpServer {
                     .to_string(),
                     None => String::new(),
                 };
+                raw_tokens += count_bpe_tokens(if new_src.is_empty() { &old_src } else { &new_src });
                 let corpus = [(path.as_str(), new_src.as_str())];
                 let report = semantic_diff_file(&engine, &path, &old_src, &new_src, lang, &corpus)
                     .map_err(|e| e.to_string())?;
@@ -882,11 +867,22 @@ impl McpServer {
                     lines.push(format!("{:?} {}::{} ({:?})", c.change, c.file_path, c.name, c.semver_impact));
                 }
             }
-            if lines.is_empty() {
-                return Ok(format!("No AST logic mutations in workspace '{ws_id}'"));
-            }
-            lines.push(format!("Overall SemVer Impact: {:?}", overall));
-            Ok(lines.join("\n"))
+            let output = if lines.is_empty() {
+                format!("No AST logic mutations in workspace '{ws_id}'")
+            } else {
+                lines.push(format!("Overall SemVer Impact: {:?}", overall));
+                lines.join("\n")
+            };
+            let served_tokens = count_bpe_tokens(&output);
+            self.record_tool_metric(
+                "lt_semantic_diff",
+                ws_id.to_string(),
+                raw_tokens,
+                served_tokens,
+                start.elapsed().as_millis() as u64,
+                false,
+            );
+            Ok(output)
         } else if let (Some(old_f), Some(new_f)) = (
             args.get("old_file").and_then(|v| v.as_str()),
             args.get("new_file").and_then(|v| v.as_str()),
@@ -914,7 +910,18 @@ impl McpServer {
                 })
                 .collect();
             out.push(format!("Overall SemVer Impact: {:?}", report.overall_semver));
-            Ok(out.join("\n"))
+            let output = out.join("\n");
+            let raw_tokens = count_bpe_tokens(&new_src);
+            let served_tokens = count_bpe_tokens(&output);
+            self.record_tool_metric(
+                "lt_semantic_diff",
+                format!("{old_f}..{new_f}"),
+                raw_tokens,
+                served_tokens,
+                start.elapsed().as_millis() as u64,
+                false,
+            );
+            Ok(output)
         } else {
             Err("Missing arguments for `lt_semantic_diff`: provide `workspace_id` or both `old_file` and `new_file` to `lt_semantic_diff`.".to_string())
         }

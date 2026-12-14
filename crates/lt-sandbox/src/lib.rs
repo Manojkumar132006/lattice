@@ -345,12 +345,15 @@ impl SandboxBackend for LocalCowBackend {
 
         let mut any_fallback = self.force_fallback;
         let mut fallback_warning: Option<String> = None;
+        let mut created_dirs = std::collections::HashSet::new();
 
         let files = store.flatten_tree_files(&workspace.head_tree)?;
         for (rel_path, blob_hash) in files {
             let dest = root_dir.join(&rel_path);
             if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
+                if created_dirs.insert(parent.to_path_buf()) {
+                    fs::create_dir_all(parent)?;
+                }
             }
             if let Ok(cas_path) = store.cas().object_file_path(&blob_hash) {
                 if cas_path.exists() {

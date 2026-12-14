@@ -28,11 +28,11 @@ cargo build --release -p lt-cli
 
 | Stage | Lattice (`lt`) | `git worktree` | Notes |
 |---|---:|---:|---|
-| Cold Index (CAS + AST + BM25) | 14,029.80 ms | — | One-time persistent `.lt/` index |
-| Incremental Re-index (1 file) | 198.25 ms | — | Stat Cache + AST delta |
-| Parallel Workspace Create (3x, warm cache) | 8,994.66 ms | 2,714.10 ms | `local-apfs-cow` (`clonefile`) vs. `git worktree add` + cache copy |
-| Merge & Verify | 3,174.86 ms | 84.66 ms | `PromotionGate` + Semantic Merge vs. `git merge` |
-| **Total End-to-End** | **26,199.33 ms** | **2,798.76 ms** | Includes one-time cold index and 3x sandbox `PromotionGate` runs for `lt` |
+| Cold Index (CAS + AST + BM25) | 13,462.05 ms | — | One-time persistent `.lt/` index |
+| Incremental Re-index (1 file) | 61.46 ms | — | Stat Cache + AST delta |
+| Parallel Workspace Create (3x, warm cache) | 932.61 ms | 864.18 ms | `local-apfs-cow` (`clonefile`) vs. `git worktree add` + cache copy |
+| Merge & Verify | 2,723.09 ms | 87.69 ms | `PromotionGate` + Semantic Merge vs. `git merge` |
+| **Total End-to-End** | **17,117.75 ms** | **951.87 ms** | Includes one-time cold index and 3x sandbox `PromotionGate` runs for `lt` |
 
 > **Note on Workspace & Cache Scaling:** In the synthetic 2,000-file fixture, warm build caches consist of 200 small files (`target/debug/deps/*.rlib` at 4 KB each and `node_modules/pkg_*/index.js`), so `git worktree` + recursive byte-copy is fast on ~800 KB of cache data while `lt` snapshots and materializes 2,000 tracked AST files into `.lt/sandboxes/`. On larger real-world build caches (hundreds of MBs to multi-GB `target/` and `node_modules/`), APFS `clonefile` CoW cloning remains constant-metadata per file while byte-copying scales linearly with cache size.
 

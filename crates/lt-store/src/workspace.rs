@@ -589,14 +589,30 @@ impl WorkspaceStore {
                     format!("{prefix}/{name}")
                 };
                 // Try reading as a nested Tree; if it's raw blob bytes, record it as a file.
-                match self.cas.get_json::<TokenNode>(&child_hash) {
-                    Ok(TokenNode::Tree { .. }) => {
-                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                // Peek the first 8 bytes on loose CAS objects so we skip SHA-256 + JSON
+                // deserialization for source blobs.
+                let maybe_tree = match self.cas.object_file_path(&child_hash) {
+                    Ok(path) if path.exists() => {
+                        let mut is_tree = false;
+                        if let Ok(mut f) = fs::File::open(&path) {
+                            use std::io::Read;
+                            let mut prefix = [0u8; 8];
+                            if let Ok(n) = f.read(&mut prefix) {
+                                is_tree = n == 8 && &prefix == b"{\"Tree\":";
+                            }
+                        }
+                        is_tree
                     }
-                    _ => {
-                        out.insert(rel, child_hash);
+                    _ => true,
+                };
+                if maybe_tree {
+                    if let Ok(TokenNode::Tree { .. }) = self.cas.get_json::<TokenNode>(&child_hash)
+                    {
+                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                        continue;
                     }
                 }
+                out.insert(rel, child_hash);
             }
         }
         Ok(())

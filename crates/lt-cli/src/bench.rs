@@ -239,14 +239,23 @@ pub fn format_markdown(report: &BenchReport) -> String {
     out
 }
 
-pub fn run_bench(root: &Path, json: bool) -> anyhow::Result<()> {
-    let report = compute_bench_report(root)?;
+fn print_report<T: serde::Serialize>(
+    json: bool,
+    report: &T,
+    markdown: &str,
+) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(report)?);
     } else {
-        print!("{}", format_markdown(&report));
+        print!("{markdown}");
     }
     Ok(())
+}
+
+pub fn run_bench(root: &Path, json: bool) -> anyhow::Result<()> {
+    let report = compute_bench_report(root)?;
+    let md = if json { String::new() } else { format_markdown(&report) };
+    print_report(json, &report, &md)
 }
 
 pub const INCREMENTAL_GATE_MS: f64 = 50.0;
@@ -435,12 +444,8 @@ pub fn format_scale_markdown(r: &ScaleBenchReport) -> String {
 
 pub fn run_scale_bench(json: bool, scale_files: usize) -> anyhow::Result<()> {
     let report = compute_scale_bench_report(scale_files)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{}", format_scale_markdown(&report));
-    }
-    Ok(())
+    let md = if json { String::new() } else { format_scale_markdown(&report) };
+    print_report(json, &report, &md)
 }
 
 pub fn run_metrics(root: &Path) -> anyhow::Result<()> {
@@ -1171,10 +1176,6 @@ pub fn format_ab_markdown(r: &AbBenchReport) -> String {
 
 pub fn run_ab_bench(json: bool, ab_files: usize) -> anyhow::Result<()> {
     let report = compute_ab_bench_report(ab_files)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{}", format_ab_markdown(&report));
-    }
-    Ok(())
+    let md = if json { String::new() } else { format_ab_markdown(&report) };
+    print_report(json, &report, &md)
 }

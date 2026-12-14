@@ -653,3 +653,121 @@ fn mcp_telemetry_records_kv_prefix_cache_fields_and_deserializes_legacy_lines() 
     assert!(ev.prefix_stable, "prefix_stable must be true");
     assert!(ev.cache_hit_eligible, "cache_hit_eligible must be true");
 }
+
+#[test]
+fn mcp_get_token_slice_uses_ranked_index_by_default_and_records_semantic_diff_metrics() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/core.rs"),
+        "pub fn core_target(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/caller.rs"),
+        "use crate::core::core_target;\npub fn cross_file_caller() -> i32 { core_target(7) }\n",
+    )
+    .unwrap();
+
+    let server = McpServer::with_root(repo);
+
+    // Call lt_get_token_slice WITHOUT workspace_id or max_tokens: should lazily build index
+    // and include cross-file callers via extract_ranked_token_slice.
+    let slice_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(201)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_token_slice",
+                "arguments": {
+                    "file_path": "src/core.rs",
+                    "symbol_name": "core_target"
+                }
+            })),
+        })
+        .unwrap();
+    let slice_res = slice_resp.result.unwrap();
+    assert!(slice_res.get("isError").is_none(), "res: {slice_res}");
+    let slice_text = slice_res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        slice_text.contains("cross_file_caller"),
+        "expected ranked cross-file caller in default slice: {slice_text}"
+    );
+
+    // Unindexed file added after initial index build should still work via single-file fallback.
+    fs::write(
+        repo.join("src/unindexed.rs"),
+        "pub fn late_fn(v: i32) -> i32 { v * 2 }\n",
+    )
+    .unwrap();
+    let fallback_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(202)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_token_slice",
+                "arguments": {
+                    "file_path": "src/unindexed.rs",
+                    "symbol_name": "late_fn"
+                }
+            })),
+        })
+        .unwrap();
+    let fallback_res = fallback_resp.result.unwrap();
+    assert!(fallback_res.get("isError").is_none(), "res: {fallback_res}");
+    assert!(fallback_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pub fn late_fn"));
+
+    // Empty lt_find_symbols should record cache_hit_eligible = false
+    server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(203)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "nonexistent_xyz_symbol" }
+            })),
+        })
+        .unwrap();
+
+    // lt_semantic_diff should emit a MetricEvent with cache_hit_eligible = false
+    let diff_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(204)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_semantic_diff",
+                "arguments": {
+                    "old_file": "src/core.rs",
+                    "new_file": "src/unindexed.rs"
+                }
+            })),
+        })
+        .unwrap();
+    assert!(diff_resp.result.unwrap().get("isError").is_none());
+
+    let metrics_raw = fs::read_to_string(repo.join(".lt/metrics.jsonl")).unwrap();
+    let events: Vec<lt_mcp::telemetry::MetricEvent> = metrics_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let empty_find = events
+        .iter()
+        .find(|e| e.tool == "lt_find_symbols")
+        .expect("lt_find_symbols metric");
+    assert!(!empty_find.cache_hit_eligible);
+
+    let diff_ev = events
+        .iter()
+        .find(|e| e.tool == "lt_semantic_diff")
+        .expect("lt_semantic_diff metric");
+    assert!(diff_ev.prefix_stable);
+    assert!(!diff_ev.cache_hit_eligible);
+}
