@@ -84,6 +84,12 @@ impl ObjectStore {
         &self.objects_dir
     }
 
+    /// Returns the on-disk CAS file path for `hash` without reading its bytes.
+    pub fn object_file_path(&self, hash: &ObjectHash) -> Result<PathBuf, StoreError> {
+        let (_, file_path) = self.object_path(hash)?;
+        Ok(file_path)
+    }
+
     /// Computes the fan-out path (`objects/ab/cdef...`) for a validated hash.
     fn object_path(&self, hash: &ObjectHash) -> Result<(PathBuf, PathBuf), StoreError> {
         if !hash.is_valid() {

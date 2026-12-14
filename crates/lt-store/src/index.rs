@@ -66,12 +66,17 @@ struct IndexedFileRecord {
 pub struct SymbolIndex {
     files: BTreeMap<String, IndexedFileRecord>,
     symbols: BTreeMap<String, IndexedSymbol>,
+    #[serde(skip)]
     name_to_ids: BTreeMap<String, Vec<String>>,
     edges_by_caller: BTreeMap<String, Vec<CallEdge>>,
+    #[serde(skip)]
     edges_by_callee: BTreeMap<String, Vec<CallEdge>>,
     doc_terms: BTreeMap<String, BTreeMap<String, u32>>,
+    #[serde(skip)]
     doc_lens: BTreeMap<String, u32>,
+    #[serde(skip)]
     total_doc_len: u64,
+    #[serde(skip)]
     postings: BTreeMap<String, BTreeMap<String, u32>>,
     last_update: IndexUpdateStats,
 }
@@ -79,10 +84,47 @@ pub struct SymbolIndex {
 impl SymbolIndex {
     pub fn load(lt_root: &Path) -> Self {
         let path = lt_root.join(INDEX_FILE_NAME);
-        fs::read(&path)
+        let mut idx: Self = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        idx.rebuild_derived_indices();
+        idx
+    }
+
+    fn rebuild_derived_indices(&mut self) {
+        self.name_to_ids.clear();
+        for (id, entry) in &self.symbols {
+            self.name_to_ids
+                .entry(entry.symbol.name.clone())
+                .or_default()
+                .push(id.clone());
+        }
+
+        self.edges_by_callee.clear();
+        for edges in self.edges_by_caller.values() {
+            for edge in edges {
+                self.edges_by_callee
+                    .entry(edge.callee_name.clone())
+                    .or_default()
+                    .push(edge.clone());
+            }
+        }
+
+        self.doc_lens.clear();
+        self.postings.clear();
+        self.total_doc_len = 0;
+        for (sym_id, tf_map) in &self.doc_terms {
+            let doc_len: u32 = tf_map.values().copied().sum();
+            self.doc_lens.insert(sym_id.clone(), doc_len);
+            self.total_doc_len += u64::from(doc_len);
+            for (term, &tf) in tf_map {
+                self.postings
+                    .entry(term.clone())
+                    .or_default()
+                    .insert(sym_id.clone(), tf);
+            }
+        }
     }
 
     pub fn exists_on_disk(lt_root: &Path) -> bool {
@@ -90,10 +132,12 @@ impl SymbolIndex {
     }
 
     pub fn save(&self, lt_root: &Path) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(self)?;
         let mut temp = NamedTempFile::new_in(lt_root)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
+        {
+            let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+        }
         temp.persist(lt_root.join(INDEX_FILE_NAME))
             .map_err(|e| StoreError::Io(e.error))?;
         Ok(())

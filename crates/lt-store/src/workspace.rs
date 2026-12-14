@@ -24,7 +24,7 @@ struct StatEntry {
     hash: ObjectHash,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StatCache {
     entries: BTreeMap<String, StatEntry>,
 }
@@ -38,6 +38,8 @@ pub struct WorkspaceStore {
     lt_root: PathBuf,
     workspaces_dir: PathBuf,
     last_index_update: Arc<Mutex<Option<IndexUpdateStats>>>,
+    cached_index: Arc<Mutex<Option<SymbolIndex>>>,
+    cached_stat_cache: Arc<Mutex<Option<StatCache>>>,
 }
 
 impl WorkspaceStore {
@@ -52,6 +54,8 @@ impl WorkspaceStore {
             lt_root,
             workspaces_dir,
             last_index_update: Arc::new(Mutex::new(None)),
+            cached_index: Arc::new(Mutex::new(None)),
+            cached_stat_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -102,6 +106,14 @@ impl WorkspaceStore {
 
     fn load_stat_cache(&self) -> StatCache {
         let path = self.stat_cache_path();
+        if !path.exists() {
+            return StatCache::default();
+        }
+        if let Ok(guard) = self.cached_stat_cache.lock() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
         fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -109,12 +121,17 @@ impl WorkspaceStore {
     }
 
     fn save_stat_cache(&self, cache: &StatCache) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(cache)?;
         let mut temp = NamedTempFile::new_in(&self.lt_root)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
+        {
+            let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer(&mut writer, cache)?;
+            writer.flush()?;
+        }
         temp.persist(self.stat_cache_path())
             .map_err(|e| StoreError::Io(e.error))?;
+        if let Ok(mut guard) = self.cached_stat_cache.lock() {
+            *guard = Some(cache.clone());
+        }
         Ok(())
     }
 
@@ -206,7 +223,15 @@ impl WorkspaceStore {
             return Ok(());
         }
 
-        let mut index = SymbolIndex::load(&self.lt_root);
+        let mut index = if index_exists {
+            self.cached_index
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| SymbolIndex::load(&self.lt_root))
+        } else {
+            SymbolIndex::default()
+        };
         let mut removed_files = 0usize;
         for path in index.indexed_file_paths() {
             if !next_cache.entries.contains_key(&path) && index.remove_file(&path) {
@@ -248,6 +273,9 @@ impl WorkspaceStore {
 
         if reindexed_files > 0 || removed_files > 0 || !index_exists {
             index.save(&self.lt_root)?;
+        }
+        if let Ok(mut guard) = self.cached_index.lock() {
+            *guard = Some(index);
         }
         Ok(())
     }
