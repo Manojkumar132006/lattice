@@ -91,6 +91,12 @@ enum Commands {
         /// Number of synthetic source files to generate for `--scale`
         #[arg(long, default_value_t = 1500)]
         scale_files: usize,
+        /// Run parallel-agent A/B benchmark (`lt` vs. plain `git worktree` + raw file reads)
+        #[arg(long)]
+        ab: bool,
+        /// Number of synthetic source files to generate for `--ab`
+        #[arg(long, default_value_t = 2000)]
+        ab_files: usize,
     },
     /// Summarize recorded MCP token-savings telemetry from .lt/metrics.jsonl
     Metrics,
@@ -589,8 +595,12 @@ async fn main() -> anyhow::Result<()> {
             json,
             scale,
             scale_files,
+            ab,
+            ab_files,
         } => {
-            if scale {
+            if ab {
+                bench::run_ab_bench(json, ab_files)?;
+            } else if scale {
                 bench::run_scale_bench(json, scale_files)?;
             } else {
                 let root = std::fs::canonicalize(".")?;

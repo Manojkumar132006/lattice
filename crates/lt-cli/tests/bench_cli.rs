@@ -149,3 +149,58 @@ fn lt_bench_scale_json_and_text_verify_speed_gates() {
     assert!(text.contains("Warm-Cache CoW Clone"));
     assert!(text.contains("PASS") || text.contains("FAIL"));
 }
+
+#[test]
+fn lt_bench_ab_json_and_markdown_compare_lt_vs_git_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_lt");
+
+    // 1. `lt bench --ab --ab-files 40 --json`
+    let out_json = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "--ab", "--ab-files", "40", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_json.status.success(),
+        "lt bench --ab --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let stdout = String::from_utf8(out_json.stdout).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(v["ab_files"].as_u64(), Some(40));
+    assert_eq!(v["tokenizer"].as_str(), Some("tiktoken o200k_base"));
+    assert!(v["parallel_agents"].as_u64().unwrap() >= 2);
+    assert!(v["speed"]["lt_total_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["speed"]["git_total_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["tokens"]["mcp_schema_tokens"].as_u64().unwrap() > 0);
+    assert!(v["tokens"]["lt_net_session_tokens"].as_u64().unwrap() > 0);
+    assert!(v["tokens"]["git_raw_session_tokens"].as_u64().unwrap() > 0);
+    assert!(
+        v["tokens"]["lt_net_session_tokens"].as_u64().unwrap()
+            < v["tokens"]["git_raw_session_tokens"].as_u64().unwrap()
+    );
+    assert!(v["tokens"]["prefix_stable_pct"].as_f64().unwrap() > 0.0);
+    assert!(!v["tokens"]["schema_hash"].as_str().unwrap().is_empty());
+    assert_eq!(v["outcomes"]["lt_conflict_rate_pct"].as_f64(), Some(0.0));
+    assert!(v["outcomes"]["git_conflict_rate_pct"].as_f64().unwrap() > 0.0);
+    assert_eq!(v["outcomes"]["lt_gate_pass_rate_pct"].as_f64(), Some(100.0));
+
+    // 2. `lt bench --ab --ab-files 40` (Markdown output)
+    let out_text = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "--ab", "--ab-files", "40"])
+        .output()
+        .unwrap();
+    assert!(
+        out_text.status.success(),
+        "lt bench --ab failed: {}",
+        String::from_utf8_lossy(&out_text.stderr)
+    );
+    let text = String::from_utf8_lossy(&out_text.stdout);
+    assert!(text.contains("Parallel-Agent A/B Benchmark"));
+    assert!(text.contains("git worktree"));
+    assert!(text.contains("o200k_base"));
+    assert!(text.contains("PromotionGate"));
+}
