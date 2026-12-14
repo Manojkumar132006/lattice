@@ -172,6 +172,11 @@ fn lt_bench_ab_json_and_markdown_compare_lt_vs_git_worktree() {
     assert_eq!(v["ab_files"].as_u64(), Some(40));
     assert_eq!(v["tokenizer"].as_str(), Some("tiktoken o200k_base"));
     assert!(v["parallel_agents"].as_u64().unwrap() >= 2);
+    assert!(v["speed"]["lt_first_workspace_create_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["speed"]["lt_workspace_create_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["speed"]["semantic_merge_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["speed"]["promotion_gate_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["speed"]["lt_merge_verify_ms"].as_f64().unwrap() > 0.0);
     assert!(v["speed"]["lt_total_ms"].as_f64().unwrap() > 0.0);
     assert!(v["speed"]["git_total_ms"].as_f64().unwrap() > 0.0);
     assert!(v["tokens"]["mcp_schema_tokens"].as_u64().unwrap() > 0);
@@ -202,5 +207,6 @@ fn lt_bench_ab_json_and_markdown_compare_lt_vs_git_worktree() {
     assert!(text.contains("Parallel-Agent A/B Benchmark"));
     assert!(text.contains("git worktree"));
     assert!(text.contains("o200k_base"));
+    assert!(text.contains("Semantic Merge"));
     assert!(text.contains("PromotionGate"));
 }
