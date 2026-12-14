@@ -230,22 +230,32 @@ impl SymbolIndex {
             return Ok(false);
         };
 
+        let extracted = engine.extract_index_data(file_path, source, lang).ok();
+        Ok(self.upsert_extracted_file(file_path, content_hash, lang, extracted, source))
+    }
+
+    /// Indexes pre-extracted symbol/edge data for `file_path`, replacing any prior entries.
+    pub fn upsert_extracted_file(
+        &mut self,
+        file_path: &str,
+        content_hash: ObjectHash,
+        lang: Language,
+        extracted: Option<Vec<ExtractedSymbolInfo>>,
+        source: &str,
+    ) -> bool {
         self.remove_file(file_path);
 
-        let extracted = match engine.extract_index_data(file_path, source, lang) {
-            Ok(items) => items,
-            Err(_) => {
-                // Keep file hash recorded with empty symbols so unparseable files aren't retried endlessly.
-                self.files.insert(
-                    file_path.to_string(),
-                    IndexedFileRecord {
-                        content_hash,
-                        language: lang,
-                        symbol_ids: Vec::new(),
-                    },
-                );
-                return Ok(true);
-            }
+        let Some(extracted) = extracted else {
+            // Keep file hash recorded with empty symbols so unparseable files aren't retried endlessly.
+            self.files.insert(
+                file_path.to_string(),
+                IndexedFileRecord {
+                    content_hash,
+                    language: lang,
+                    symbol_ids: Vec::new(),
+                },
+            );
+            return true;
         };
 
         let mut symbol_ids = Vec::with_capacity(extracted.len());
@@ -263,7 +273,7 @@ impl SymbolIndex {
                 symbol_ids,
             },
         );
-        Ok(true)
+        true
     }
 
     fn insert_symbol(&mut self, info: ExtractedSymbolInfo, lang: Language, source: &str) {
