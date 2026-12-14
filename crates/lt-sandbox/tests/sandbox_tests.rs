@@ -1,4 +1,4 @@
-use lt_sandbox::{verify_workspace, LocalCowBackend};
+use lt_sandbox::{verify_workspace, LocalCowBackend, SandboxBackend};
 use lt_store::{StoreError, WorkspaceStore};
 use std::fs;
 use tempfile::tempdir;
@@ -62,4 +62,232 @@ fn sandbox_isolates_edits_tears_down_and_gates_promotion() {
     let promoted = store.promote_workspace("agent-a", "main", &[]).unwrap();
     let agent_ws = store.get_workspace("agent-a").unwrap();
     assert_eq!(promoted.head_tree, agent_ws.head_tree);
+}
+
+#[test]
+fn cow_materialize_clones_warm_caches_with_isolation_and_reports_cow_status() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    fs::create_dir_all(&lt_dir).unwrap();
+    fs::write(root.join("main.rs"), "pub fn hello() {}\n").unwrap();
+
+    // Warm build caches (`target/` and `node_modules/`)
+    let target_dir = root.join("target").join("debug");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("artifact.rlib"), b"compiled-rlib-bytes").unwrap();
+
+    let nm_dir = root.join("node_modules").join("pkg");
+    fs::create_dir_all(&nm_dir).unwrap();
+    fs::write(nm_dir.join("index.js"), b"module.exports = 1;").unwrap();
+
+    let store = WorkspaceStore::open(&lt_dir).unwrap();
+    let ws = store.create_workspace(root, "agent-cow", Some("agent-cow")).unwrap();
+
+    let backend = LocalCowBackend::new();
+    let sandbox_root = lt_dir.join("sandboxes");
+    let handle = backend
+        .materialize(&store, &ws, root, &sandbox_root)
+        .unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            handle.cow_used,
+            "expected APFS clonefile CoW on macOS, got fallback: {:?}",
+            handle.fallback_warning
+        );
+        assert!(handle.fallback_warning.is_none());
+    }
+
+    // Build caches must be materialized as isolated directories (not symlinks)
+    let sb_artifact = handle.root_dir.join("target").join("debug").join("artifact.rlib");
+    assert!(sb_artifact.exists());
+    assert!(!handle.root_dir.join("target").is_symlink());
+    assert!(handle.root_dir.join("node_modules").join("pkg").join("index.js").exists());
+
+    // Mutating sandbox cache must NOT mutate source_root cache
+    fs::write(&sb_artifact, b"mutated-in-sandbox").unwrap();
+    assert_eq!(
+        fs::read(target_dir.join("artifact.rlib")).unwrap(),
+        b"compiled-rlib-bytes"
+    );
+
+    backend.teardown(handle).unwrap();
+}
+
+#[test]
+fn cow_fallback_emits_explicit_warning_and_strict_mode_errors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    fs::create_dir_all(&lt_dir).unwrap();
+    fs::write(root.join("app.rs"), "pub fn run() {}\n").unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join("target").join("cache.bin"), b"cache").unwrap();
+
+    let store = WorkspaceStore::open(&lt_dir).unwrap();
+    let ws = store.create_workspace(root, "agent-fb", Some("agent-fb")).unwrap();
+    let sandbox_root = lt_dir.join("sandboxes");
+
+    // 1. Simulated CoW-unavailable fallback must surface explicit warning & flag
+    let fallback_backend = LocalCowBackend::with_copy_fallback();
+    let handle = fallback_backend
+        .materialize(&store, &ws, root, &sandbox_root)
+        .unwrap();
+    assert!(!handle.cow_used);
+    let warning = handle
+        .fallback_warning
+        .as_deref()
+        .expect("fallback_warning must be populated when CoW falls back to byte copy");
+    assert!(
+        warning.contains("fallback") || warning.contains("byte copy"),
+        "unexpected warning text: {warning}"
+    );
+    assert!(handle.root_dir.join("target").join("cache.bin").exists());
+    fallback_backend.teardown(handle).unwrap();
+
+    // 2. Strict CoW mode must error instead of silently falling back when CoW is unavailable
+    let report = lt_sandbox::clone_dir_cow_with_options(
+        &root.join("target"),
+        &sandbox_root.join("strict-dst"),
+        false,
+        true,
+    );
+    assert!(
+        matches!(report, Err(lt_sandbox::SandboxError::CowUnavailable { .. })),
+        "expected CowUnavailable error, got: {report:?}"
+    );
+}
+
+#[test]
+fn dir_cow_overlays_dirty_and_deleted_files_with_sibling_and_cache_isolation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    fs::create_dir_all(&lt_dir).unwrap();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src").join("keep.rs"), "pub fn keep() -> i32 { 1 }\n").unwrap();
+    fs::write(root.join("src").join("modify.rs"), "pub fn val() -> i32 { 10 }\n").unwrap();
+    fs::write(root.join("src").join("obsolete.rs"), "pub fn old() {}\n").unwrap();
+
+    // Warm build cache
+    let target_dir = root.join("target").join("debug");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("deps.rlib"), b"base-cache-bytes").unwrap();
+
+    let store = WorkspaceStore::open(&lt_dir).unwrap();
+    store.create_workspace(root, "agent-1", Some("ws-dirty")).unwrap();
+    let ws_clean = store.create_workspace(root, "agent-2", Some("ws-clean")).unwrap();
+
+    // Mutate working tree for ws-dirty: modify 1 file, add 1 nested file, delete 1 file
+    fs::write(root.join("src").join("modify.rs"), "pub fn val() -> i32 { 99 }\n").unwrap();
+    fs::create_dir_all(root.join("src").join("extra")).unwrap();
+    fs::write(
+        root.join("src").join("extra").join("added.rs"),
+        "pub fn added() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("src").join("obsolete.rs")).unwrap();
+
+    let ws_dirty = store
+        .record_snapshot(root, "ws-dirty", "modify, add, delete")
+        .unwrap();
+
+    let backend = LocalCowBackend::new();
+    let sandbox_root = lt_dir.join("sandboxes");
+
+    let h_dirty = backend
+        .materialize(&store, &ws_dirty, root, &sandbox_root)
+        .unwrap();
+    let h_clean = backend
+        .materialize(&store, &ws_clean, root, &sandbox_root)
+        .unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(h_dirty.cow_used, "expected CoW on macOS: {:?}", h_dirty.fallback_warning);
+        assert!(h_clean.cow_used, "expected CoW on macOS: {:?}", h_clean.fallback_warning);
+        assert!(h_dirty.fallback_warning.is_none());
+        assert!(h_clean.fallback_warning.is_none());
+    }
+
+    // Dirty sandbox sees modified, added, kept, and does NOT see deleted file
+    assert_eq!(
+        fs::read_to_string(h_dirty.root_dir.join("src").join("modify.rs")).unwrap(),
+        "pub fn val() -> i32 { 99 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(h_dirty.root_dir.join("src").join("keep.rs")).unwrap(),
+        "pub fn keep() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(h_dirty.root_dir.join("src").join("extra").join("added.rs")).unwrap(),
+        "pub fn added() -> bool { true }\n"
+    );
+    assert!(!h_dirty.root_dir.join("src").join("obsolete.rs").exists());
+
+    // Sibling clean sandbox sees base state (no leaked edits or deletions)
+    assert_eq!(
+        fs::read_to_string(h_clean.root_dir.join("src").join("modify.rs")).unwrap(),
+        "pub fn val() -> i32 { 10 }\n"
+    );
+    assert!(h_clean.root_dir.join("src").join("obsolete.rs").exists());
+    assert!(!h_clean.root_dir.join("src").join("extra").join("added.rs").exists());
+
+    // Warm cache isolation across dirty sandbox, clean sibling, and source_root
+    let dirty_cache = h_dirty.root_dir.join("target").join("debug").join("deps.rlib");
+    let clean_cache = h_clean.root_dir.join("target").join("debug").join("deps.rlib");
+    assert_eq!(fs::read(&dirty_cache).unwrap(), b"base-cache-bytes");
+    assert_eq!(fs::read(&clean_cache).unwrap(), b"base-cache-bytes");
+
+    fs::write(&dirty_cache, b"dirty-mutated-cache").unwrap();
+    assert_eq!(fs::read(&clean_cache).unwrap(), b"base-cache-bytes");
+    assert_eq!(fs::read(target_dir.join("deps.rlib")).unwrap(), b"base-cache-bytes");
+
+    backend.teardown(h_dirty).unwrap();
+    backend.teardown(h_clean).unwrap();
+    assert_eq!(fs::read_dir(&sandbox_root).unwrap().count(), 0);
+}
+
+#[test]
+fn dir_cow_overlay_preserves_fallback_warning_and_strict_mode() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    fs::create_dir_all(&lt_dir).unwrap();
+    fs::write(root.join("a.txt"), "v1\n").unwrap();
+    fs::write(root.join("gone.txt"), "bye\n").unwrap();
+    fs::create_dir_all(root.join("node_modules").join("dep")).unwrap();
+    fs::write(root.join("node_modules").join("dep").join("index.js"), "1").unwrap();
+
+    let store = WorkspaceStore::open(&lt_dir).unwrap();
+    store.create_workspace(root, "agent-fb", Some("ws-fb")).unwrap();
+    fs::write(root.join("a.txt"), "v2\n").unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    let ws_dirty = store.record_snapshot(root, "ws-fb", "edit and delete").unwrap();
+
+    let sandbox_root = lt_dir.join("sandboxes");
+    let fallback_backend = LocalCowBackend::with_copy_fallback();
+    let handle = fallback_backend
+        .materialize(&store, &ws_dirty, root, &sandbox_root)
+        .unwrap();
+
+    assert!(!handle.cow_used);
+    assert!(handle.fallback_warning.is_some());
+    assert_eq!(
+        fs::read_to_string(handle.root_dir.join("a.txt")).unwrap(),
+        "v2\n"
+    );
+    assert!(!handle.root_dir.join("gone.txt").exists());
+    assert!(handle
+        .root_dir
+        .join("node_modules")
+        .join("dep")
+        .join("index.js")
+        .exists());
+
+    fallback_backend.teardown(handle).unwrap();
+    assert_eq!(fs::read_dir(&sandbox_root).unwrap().count(), 0);
 }

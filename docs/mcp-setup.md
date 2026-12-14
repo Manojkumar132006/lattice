@@ -24,6 +24,16 @@ lt --version
 
 ## 2. Configure Your Harness
 
+The fastest way to register `lt mcp` (and optionally the `PreToolUse` hook) is:
+
+```bash
+lt install --agent claude --with-hook   # or: cursor, antigravity, codex, vscode, gemini, windsurf, opencode, all
+```
+
+*(Supports `--global` for user-level configs, `--bin <path>` for GUI PATH overrides, `--path <file>`, and `--dry-run`.)*
+
+Or configure manually:
+
 ### Claude Code
 
 Either run the CLI command:
@@ -117,3 +127,27 @@ Lattice MCP Session Metrics (12 calls | 18420 raw -> 3104 served tokens | 15316 
 ```
 
 *(Tip: `lt_get_symbol_skeleton` and `lt_get_token_slice` return compact reversible stubs `[lt:cached hash=...]` when called again on unchanged output. Pass `"refresh": true` whenever you need the full text re-emitted.)*
+
+---
+
+## 5. Opt-in `PreToolUse` Hook
+
+To nudge agents away from raw `read_file` or `grep` calls on supported source files (`.rs`, `.ts`, `.tsx`, `.js`, `.py`, `.go`, etc.) while allowing non-source files (`README.md`, `Cargo.toml`, `package.json`) through untouched, wire the provided [`docs/hooks/lt-pretooluse-hook.sh`](hooks/lt-pretooluse-hook.sh) script as a `PreToolUse` hook in your harness configuration:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|Read|view_file|grep|Grep|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh docs/hooks/lt-pretooluse-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```

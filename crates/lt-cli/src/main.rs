@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use lt_cli::{bench, tui};
+use lt_cli::{bench, install, tui};
 use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
 use lt_core::{DiffKind, Language, ObjectHash, OperationKind, SemVerImpact};
 use lt_git::GitBridge;
@@ -80,11 +80,47 @@ enum Commands {
     },
     /// Start the Model Context Protocol (MCP) server for AI agents
     Mcp,
+    /// Install Lattice MCP configuration for an AI coding agent harness
+    Install {
+        /// Target agent harness (claude, cursor, antigravity, codex, vscode, gemini, windsurf, opencode, all)
+        #[arg(long)]
+        agent: String,
+        /// Write to the user-global harness config instead of repo-local config
+        #[arg(long)]
+        global: bool,
+        /// Override the target config file path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Command or binary path to register for `lt`
+        #[arg(long, default_value = "lt")]
+        bin: String,
+        /// Also install the opt-in PreToolUse hook to steer raw reads/grep toward `lt`
+        #[arg(long)]
+        with_hook: bool,
+        /// Preview changes without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Benchmark real o200k_base BPE token savings and Stat Cache latency on this repository
     Bench {
         /// Output machine-readable JSON instead of a Markdown table
         #[arg(long)]
         json: bool,
+        /// Run startup-scale speed-gate benchmark (synthetic 1,000-5,000 file multi-language repo)
+        #[arg(long)]
+        scale: bool,
+        /// Number of synthetic source files to generate for `--scale`
+        #[arg(long, default_value_t = 1500)]
+        scale_files: usize,
+        /// Run parallel-agent A/B benchmark (`lt` vs. plain `git worktree` + raw file reads)
+        #[arg(long)]
+        ab: bool,
+        /// Number of synthetic source files to generate for `--ab`
+        #[arg(long, default_value_t = 2000)]
+        ab_files: usize,
     },
     /// Summarize recorded MCP token-savings telemetry from .lt/metrics.jsonl
     Metrics,
@@ -579,9 +615,43 @@ async fn main() -> anyhow::Result<()> {
             let server = McpServer::new();
             server.run_stdio().await?;
         }
-        Commands::Bench { json } => {
+        Commands::Install {
+            agent,
+            global,
+            path,
+            bin,
+            with_hook,
+            dry_run,
+            json,
+        } => {
             let root = std::fs::canonicalize(".")?;
-            bench::run_bench(&root, json)?;
+            install::run_install(
+                &root,
+                &agent,
+                global,
+                path.as_deref(),
+                &bin,
+                with_hook,
+                dry_run,
+                json,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+        Commands::Bench {
+            json,
+            scale,
+            scale_files,
+            ab,
+            ab_files,
+        } => {
+            if ab {
+                bench::run_ab_bench(json, ab_files)?;
+            } else if scale {
+                bench::run_scale_bench(json, scale_files)?;
+            } else {
+                let root = std::fs::canonicalize(".")?;
+                bench::run_bench(&root, json)?;
+            }
         }
         Commands::Metrics => {
             let root = std::fs::canonicalize(".")?;

@@ -1,15 +1,31 @@
 use crate::cas::{ObjectStore, StoreError};
-use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode};
+use crate::codec::{
+    read_header, read_i128, read_len, read_str, read_u64, write_i128, write_len, write_str,
+    write_u32, write_u64,
+};
+use crate::index::{
+    CallEdge, IndexStats, IndexUpdateStats, IndexedSymbol, SymbolIndex, SymbolSearchHit,
+};
+use lt_ast::{detect_language, AstEngine, ExtractedSymbolInfo};
+use lt_core::{
+    AgentWorkspace, Language, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const IGNORED_DIRS: &[&str] = &[".git", ".lt", "target", "node_modules"];
 const MAX_CAS_RETRIES: usize = 32;
+const STAT_CACHE_BIN_FILE: &str = "stat_cache.bin";
+const STAT_CACHE_JSON_FILE: &str = "stat_cache.json";
+const STAT_CACHE_MAGIC: &[u8; 4] = b"LTSC";
+const STAT_CACHE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StatEntry {
@@ -19,9 +35,35 @@ struct StatEntry {
     hash: ObjectHash,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StatCache {
     entries: BTreeMap<String, StatEntry>,
+}
+
+struct DirNode {
+    files: Vec<(String, String)>,
+    subdirs: BTreeMap<String, DirNode>,
+}
+
+struct ColdFileTask {
+    abs_path: PathBuf,
+    rel_path: String,
+    size: u64,
+    mtime_ns: i128,
+    inode: u64,
+    lang: Option<Language>,
+}
+
+struct FreshFileData {
+    source: String,
+    lang: Language,
+    extracted: Option<Vec<ExtractedSymbolInfo>>,
+}
+
+struct ProcessedFile {
+    rel_path: String,
+    stat_entry: StatEntry,
+    fresh: Option<FreshFileData>,
 }
 
 /// Manages isolated `AgentWorkspace` pointer files under `.lt/workspaces/`,
@@ -32,6 +74,9 @@ pub struct WorkspaceStore {
     pub(crate) cas: ObjectStore,
     lt_root: PathBuf,
     workspaces_dir: PathBuf,
+    last_index_update: Arc<Mutex<Option<IndexUpdateStats>>>,
+    cached_index: Arc<Mutex<Option<SymbolIndex>>>,
+    cached_stat_cache: Arc<Mutex<Option<StatCache>>>,
 }
 
 impl WorkspaceStore {
@@ -45,6 +90,9 @@ impl WorkspaceStore {
             cas,
             lt_root,
             workspaces_dir,
+            last_index_update: Arc::new(Mutex::new(None)),
+            cached_index: Arc::new(Mutex::new(None)),
+            cached_stat_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -90,24 +138,87 @@ impl WorkspaceStore {
     }
 
     fn stat_cache_path(&self) -> PathBuf {
-        self.lt_root.join("stat_cache.json")
+        self.lt_root.join(STAT_CACHE_BIN_FILE)
+    }
+
+    fn legacy_stat_cache_path(&self) -> PathBuf {
+        self.lt_root.join(STAT_CACHE_JSON_FILE)
+    }
+
+    fn read_stat_cache_bin(path: &Path) -> Option<StatCache> {
+        let file = fs::File::open(path).ok()?;
+        let mut reader = BufReader::new(file);
+        read_header(&mut reader, STAT_CACHE_MAGIC, STAT_CACHE_VERSION).ok()?;
+        let count = read_len(&mut reader).ok()?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            let rel = read_str(&mut reader).ok()?;
+            let size = read_u64(&mut reader).ok()?;
+            let mtime_ns = read_i128(&mut reader).ok()?;
+            let inode = read_u64(&mut reader).ok()?;
+            let hash = ObjectHash(read_str(&mut reader).ok()?);
+            entries.insert(
+                rel,
+                StatEntry {
+                    size,
+                    mtime_ns,
+                    inode,
+                    hash,
+                },
+            );
+        }
+        Some(StatCache { entries })
+    }
+
+    fn write_stat_cache_bin(path: &Path, lt_root: &Path, cache: &StatCache) -> Result<(), StoreError> {
+        let mut temp = NamedTempFile::new_in(lt_root)?;
+        {
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            writer.write_all(STAT_CACHE_MAGIC)?;
+            write_u32(&mut writer, STAT_CACHE_VERSION)?;
+            write_len(&mut writer, cache.entries.len())?;
+            for (rel, entry) in &cache.entries {
+                write_str(&mut writer, rel)?;
+                write_u64(&mut writer, entry.size)?;
+                write_i128(&mut writer, entry.mtime_ns)?;
+                write_u64(&mut writer, entry.inode)?;
+                write_str(&mut writer, entry.hash.as_str())?;
+            }
+            writer.flush()?;
+        }
+        temp.persist(path).map_err(|e| StoreError::Io(e.error))?;
+        Ok(())
     }
 
     fn load_stat_cache(&self) -> StatCache {
-        let path = self.stat_cache_path();
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let bin_path = self.stat_cache_path();
+        let json_path = self.legacy_stat_cache_path();
+        if !bin_path.exists() && !json_path.exists() {
+            return StatCache::default();
+        }
+        if let Ok(guard) = self.cached_stat_cache.lock() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
+        let loaded = Self::read_stat_cache_bin(&bin_path)
+            .or_else(|| {
+                fs::read(&json_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.cached_stat_cache.lock() {
+            *guard = Some(loaded.clone());
+        }
+        loaded
     }
 
     fn save_stat_cache(&self, cache: &StatCache) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(cache)?;
-        let mut temp = NamedTempFile::new_in(&self.lt_root)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.stat_cache_path())
-            .map_err(|e| StoreError::Io(e.error))?;
+        Self::write_stat_cache_bin(&self.stat_cache_path(), &self.lt_root, cache)?;
+        if let Ok(mut guard) = self.cached_stat_cache.lock() {
+            *guard = Some(cache.clone());
+        }
         Ok(())
     }
 
@@ -148,25 +259,293 @@ impl WorkspaceStore {
         (size, mtime_ns, inode)
     }
 
+    fn default_parallelism() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    }
+
     /// Recursively snapshots `repo_root` into a **hierarchical** Merkle tree
     /// (one `TokenNode::Tree` per directory), using the local Stat Cache to
-    /// skip reading and re-hashing unchanged files.
+    /// skip reading and re-hashing unchanged files, and incrementally updating
+    /// the persistent symbol, call-edge, and BM25 lexical index under `.lt/`.
     pub fn snapshot_directory(&self, repo_root: &Path) -> Result<ObjectHash, StoreError> {
+        self.snapshot_directory_with_threads(repo_root, Self::default_parallelism())
+    }
+
+    /// Same as `snapshot_directory`, bounding cold-file hashing and AST extraction
+    /// to at most `max_threads` worker threads.
+    pub fn snapshot_directory_with_threads(
+        &self,
+        repo_root: &Path,
+        max_threads: usize,
+    ) -> Result<ObjectHash, StoreError> {
         let prev_cache = self.load_stat_cache();
         let mut next_cache = StatCache::default();
-        let root_hash = self.build_dir_tree(repo_root, repo_root, &prev_cache, &mut next_cache)?;
-        self.save_stat_cache(&next_cache)?;
+        let mut cold_tasks = Vec::new();
+        let dir_tree = Self::scan_dir_tree(
+            repo_root,
+            repo_root,
+            &prev_cache,
+            &mut next_cache,
+            &mut cold_tasks,
+        )?;
+        let processed = self.process_cold_tasks(&cold_tasks, max_threads)?;
+        let mut fresh_data: BTreeMap<String, FreshFileData> = BTreeMap::new();
+        for pf in processed {
+            next_cache.entries.insert(pf.rel_path.clone(), pf.stat_entry);
+            if let Some(fresh) = pf.fresh {
+                fresh_data.insert(pf.rel_path, fresh);
+            }
+        }
+
+        let root_hash = self.assemble_dir_tree(&dir_tree, &next_cache)?;
+        if next_cache.entries != prev_cache.entries || !self.stat_cache_path().exists() {
+            self.save_stat_cache(&next_cache)?;
+        }
+        self.update_symbol_index(&prev_cache, &next_cache, fresh_data)?;
         Ok(root_hash)
     }
 
-    fn build_dir_tree(
+    fn process_cold_task(
+        cas: &ObjectStore,
+        engine: &AstEngine,
+        task: &ColdFileTask,
+    ) -> Result<ProcessedFile, StoreError> {
+        let bytes = fs::read(&task.abs_path)?;
+        let hash = cas.put(&bytes)?;
+        let fresh = task.lang.map(|lang| {
+            let source = String::from_utf8_lossy(&bytes).into_owned();
+            let extracted = engine.extract_index_data(&task.rel_path, &source, lang).ok();
+            FreshFileData {
+                source,
+                lang,
+                extracted,
+            }
+        });
+        Ok(ProcessedFile {
+            rel_path: task.rel_path.clone(),
+            stat_entry: StatEntry {
+                size: task.size,
+                mtime_ns: task.mtime_ns,
+                inode: task.inode,
+                hash,
+            },
+            fresh,
+        })
+    }
+
+    fn process_cold_tasks(
         &self,
+        tasks: &[ColdFileTask],
+        max_threads: usize,
+    ) -> Result<Vec<ProcessedFile>, StoreError> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let workers = max_threads.max(1).min(tasks.len());
+        if workers == 1 {
+            let engine = AstEngine::new();
+            let mut out = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                out.push(Self::process_cold_task(&self.cas, &engine, task)?);
+            }
+            return Ok(out);
+        }
+
+        let next_idx = AtomicUsize::new(0);
+        let cas = &self.cas;
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| -> Result<Vec<ProcessedFile>, StoreError> {
+                    let engine = AstEngine::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        local.push(Self::process_cold_task(cas, &engine, &tasks[idx])?);
+                    }
+                    Ok(local)
+                }));
+            }
+
+            let mut all = Vec::with_capacity(tasks.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| StoreError::Io(std::io::Error::other("worker thread panicked")))??;
+                all.extend(part);
+            }
+            Ok(all)
+        })
+    }
+
+    fn update_symbol_index(
+        &self,
+        prev_cache: &StatCache,
+        next_cache: &StatCache,
+        mut fresh_data: BTreeMap<String, FreshFileData>,
+    ) -> Result<(), StoreError> {
+        let index_exists = SymbolIndex::exists_on_disk(&self.lt_root);
+        let bin_exists = SymbolIndex::bin_exists_on_disk(&self.lt_root);
+        let no_deletions = prev_cache.entries.len() == next_cache.entries.len()
+            && prev_cache
+                .entries
+                .keys()
+                .all(|k| next_cache.entries.contains_key(k));
+
+        // Fast path: binary index exists, no files were re-read, and no files were removed/added.
+        if bin_exists && fresh_data.is_empty() && no_deletions {
+            let skipped_files = next_cache
+                .entries
+                .keys()
+                .filter(|path| detect_language(path).is_some())
+                .count();
+            let stats = IndexUpdateStats {
+                reindexed_files: 0,
+                skipped_files,
+                removed_files: 0,
+            };
+            if let Ok(mut guard) = self.last_index_update.lock() {
+                *guard = Some(stats);
+            }
+            return Ok(());
+        }
+
+        let mut index = self
+            .cached_index
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| {
+                if index_exists {
+                    SymbolIndex::load(&self.lt_root)
+                } else {
+                    SymbolIndex::default()
+                }
+            });
+        let mut removed_files = 0usize;
+        for path in index.indexed_file_paths() {
+            if !next_cache.entries.contains_key(&path) && index.remove_file(&path) {
+                removed_files += 1;
+            }
+        }
+
+        let engine = AstEngine::new();
+        let mut reindexed_files = 0usize;
+        let mut skipped_files = 0usize;
+
+        for (rel, entry) in &next_cache.entries {
+            if detect_language(rel).is_none() {
+                continue;
+            }
+            if index.is_file_current(rel, &entry.hash) {
+                skipped_files += 1;
+                continue;
+            }
+            if let Some(fresh) = fresh_data.remove(rel) {
+                if index.upsert_extracted_file(
+                    rel,
+                    entry.hash.clone(),
+                    fresh.lang,
+                    fresh.extracted,
+                    &fresh.source,
+                ) {
+                    reindexed_files += 1;
+                }
+            } else {
+                let bytes = self.cas.get(&entry.hash)?;
+                let source = String::from_utf8_lossy(&bytes);
+                if index.upsert_file(&engine, rel, entry.hash.clone(), &source)? {
+                    reindexed_files += 1;
+                }
+            }
+        }
+
+        let stats = IndexUpdateStats {
+            reindexed_files,
+            skipped_files,
+            removed_files,
+        };
+        index.set_last_update(stats.clone());
+        if let Ok(mut guard) = self.last_index_update.lock() {
+            *guard = Some(stats);
+        }
+
+        if reindexed_files > 0 || removed_files > 0 || !bin_exists {
+            index.save(&self.lt_root)?;
+        }
+        if let Ok(mut guard) = self.cached_index.lock() {
+            *guard = Some(index);
+        }
+        Ok(())
+    }
+
+    fn with_cached_index<T>(&self, f: impl FnOnce(&SymbolIndex) -> T) -> Result<T, StoreError> {
+        let mut guard = self
+            .cached_index
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("cached_index lock poisoned")))?;
+        if guard.is_none() {
+            *guard = Some(SymbolIndex::load(&self.lt_root));
+        }
+        let index = guard.as_ref().expect("cached_index populated above");
+        Ok(f(index))
+    }
+
+    /// Returns statistics for the persisted symbol, edge, and BM25 lexical index.
+    pub fn index_stats(&self) -> Result<IndexStats, StoreError> {
+        let mut stats = self.with_cached_index(SymbolIndex::stats)?;
+        if let Ok(guard) = self.last_index_update.lock() {
+            if let Some(last) = guard.as_ref() {
+                stats.last_update = last.clone();
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Returns all indexed symbols for `file_path` without re-parsing the repo.
+    pub fn get_file_symbols(&self, file_path: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
+        self.with_cached_index(|idx| idx.get_file_symbols(file_path))
+    }
+
+    /// Returns all indexed symbols whose exact name matches `name`.
+    pub fn find_symbols_by_name(&self, name: &str) -> Result<Vec<IndexedSymbol>, StoreError> {
+        self.with_cached_index(|idx| idx.find_symbols_by_name(name))
+    }
+
+    /// Runs a BM25 lexical query over the persisted symbol index without re-parsing the repo.
+    pub fn search_symbols(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolSearchHit>, StoreError> {
+        self.with_cached_index(|idx| idx.search_symbols(query, limit))
+    }
+
+    /// Returns all persisted call/reference edges targeting `symbol_name`.
+    pub fn find_callers(&self, symbol_name: &str) -> Result<Vec<CallEdge>, StoreError> {
+        self.with_cached_index(|idx| idx.find_callers(symbol_name))
+    }
+
+    /// Returns all persisted call/reference edges originating from `symbol_id`.
+    pub fn find_callees(&self, symbol_id: &str) -> Result<Vec<CallEdge>, StoreError> {
+        self.with_cached_index(|idx| idx.find_callees(symbol_id))
+    }
+
+    fn scan_dir_tree(
         root: &Path,
         current: &Path,
         prev_cache: &StatCache,
         next_cache: &mut StatCache,
-    ) -> Result<ObjectHash, StoreError> {
-        let mut entries = BTreeMap::new();
+        cold_tasks: &mut Vec<ColdFileTask>,
+    ) -> Result<DirNode, StoreError> {
+        let mut files = Vec::new();
+        let mut subdirs = BTreeMap::new();
 
         for entry in fs::read_dir(current)? {
             let entry = entry?;
@@ -179,9 +558,8 @@ impl WorkspaceStore {
                 if IGNORED_DIRS.contains(&name_str.as_str()) {
                     continue;
                 }
-                let child_tree_hash =
-                    self.build_dir_tree(root, &path, prev_cache, next_cache)?;
-                entries.insert(name_str, child_tree_hash);
+                let child = Self::scan_dir_tree(root, &path, prev_cache, next_cache, cold_tasks)?;
+                subdirs.insert(name_str, child);
             } else if file_type.is_file() {
                 let rel = path
                     .strip_prefix(root)
@@ -192,31 +570,61 @@ impl WorkspaceStore {
                 let meta = entry.metadata()?;
                 let (size, mtime_ns, inode) = Self::file_stat_key(&meta);
 
-                let blob_hash = match prev_cache.entries.get(&rel) {
+                match prev_cache.entries.get(&rel) {
                     Some(cached)
                         if cached.size == size
                             && cached.mtime_ns == mtime_ns
                             && cached.inode == inode =>
                     {
-                        cached.hash.clone()
+                        next_cache.entries.insert(
+                            rel.clone(),
+                            StatEntry {
+                                size,
+                                mtime_ns,
+                                inode,
+                                hash: cached.hash.clone(),
+                            },
+                        );
                     }
                     _ => {
-                        let bytes = fs::read(&path)?;
-                        self.cas.put(&bytes)?
+                        cold_tasks.push(ColdFileTask {
+                            abs_path: path,
+                            rel_path: rel.clone(),
+                            size,
+                            mtime_ns,
+                            inode,
+                            lang: detect_language(&rel),
+                        });
                     }
-                };
+                }
 
-                next_cache.entries.insert(
-                    rel,
-                    StatEntry {
-                        size,
-                        mtime_ns,
-                        inode,
-                        hash: blob_hash.clone(),
-                    },
-                );
-                entries.insert(name_str, blob_hash);
+                files.push((name_str, rel));
             }
+        }
+
+        Ok(DirNode { files, subdirs })
+    }
+
+    fn assemble_dir_tree(
+        &self,
+        dir: &DirNode,
+        cache: &StatCache,
+    ) -> Result<ObjectHash, StoreError> {
+        let mut entries = BTreeMap::new();
+
+        for (name, rel) in &dir.files {
+            let stat = cache.entries.get(rel).ok_or_else(|| {
+                StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing stat entry for {rel}"),
+                ))
+            })?;
+            entries.insert(name.clone(), stat.hash.clone());
+        }
+
+        for (name, subdir) in &dir.subdirs {
+            let child_hash = self.assemble_dir_tree(subdir, cache)?;
+            entries.insert(name.clone(), child_hash);
         }
 
         let tree = TokenNode::Tree { entries };
@@ -423,14 +831,30 @@ impl WorkspaceStore {
                     format!("{prefix}/{name}")
                 };
                 // Try reading as a nested Tree; if it's raw blob bytes, record it as a file.
-                match self.cas.get_json::<TokenNode>(&child_hash) {
-                    Ok(TokenNode::Tree { .. }) => {
-                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                // Peek the first 8 bytes on loose CAS objects so we skip SHA-256 + JSON
+                // deserialization for source blobs.
+                let maybe_tree = match self.cas.object_file_path(&child_hash) {
+                    Ok(path) if path.exists() => {
+                        let mut is_tree = false;
+                        if let Ok(mut f) = fs::File::open(&path) {
+                            use std::io::Read;
+                            let mut prefix = [0u8; 8];
+                            if let Ok(n) = f.read(&mut prefix) {
+                                is_tree = n == 8 && &prefix == b"{\"Tree\":";
+                            }
+                        }
+                        is_tree
                     }
-                    _ => {
-                        out.insert(rel, child_hash);
+                    _ => true,
+                };
+                if maybe_tree {
+                    if let Ok(TokenNode::Tree { .. }) = self.cas.get_json::<TokenNode>(&child_hash)
+                    {
+                        self.collect_tree_blobs(&child_hash, &rel, out)?;
+                        continue;
                     }
                 }
+                out.insert(rel, child_hash);
             }
         }
         Ok(())
