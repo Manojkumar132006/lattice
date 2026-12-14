@@ -82,7 +82,7 @@ enum Commands {
     Mcp,
     /// Install Lattice MCP configuration for an AI coding agent harness
     Install {
-        /// Target agent harness (claude, cursor, antigravity, codex, vscode, gemini, windsurf, all)
+        /// Target agent harness (claude, cursor, antigravity, codex, vscode, gemini, windsurf, opencode, all)
         #[arg(long)]
         agent: String,
         /// Write to the user-global harness config instead of repo-local config

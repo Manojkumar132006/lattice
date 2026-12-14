@@ -143,6 +143,51 @@ fn install_agent_supports_cursor_vscode_codex_gemini_windsurf_and_antigravity() 
         .join(".gemini/antigravity/mcp_config.json");
     let agy_json: Value = serde_json::from_str(&fs::read_to_string(agy_path).unwrap()).unwrap();
     assert_eq!(agy_json["mcpServers"]["lattice"]["command"], "lt");
+
+    // OpenCode (project opencode.json, preserves $schema & existing servers; also --global)
+    fs::write(
+        dir.path().join("opencode.json"),
+        r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "other": {
+        "type": "local",
+        "command": ["other", "mcp"]
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let out = Command::new(lt_bin())
+        .current_dir(dir.path())
+        .args(["install", "--agent", "opencode"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let opencode_json: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("opencode.json")).unwrap())
+            .unwrap();
+    assert_eq!(opencode_json["$schema"], "https://opencode.ai/config.json");
+    assert_eq!(opencode_json["mcp"]["servers"]["other"]["type"], "local");
+    assert_eq!(opencode_json["mcp"]["servers"]["lattice"]["type"], "local");
+    assert_eq!(opencode_json["mcp"]["servers"]["lattice"]["command"][0], "lt");
+    assert_eq!(opencode_json["mcp"]["servers"]["lattice"]["command"][1], "mcp");
+    assert_eq!(opencode_json["mcp"]["servers"]["lattice"]["enabled"], true);
+
+    let out_global = Command::new(lt_bin())
+        .current_dir(dir.path())
+        .env("HOME", fake_home.path())
+        .args(["install", "--agent", "opencode", "--global"])
+        .output()
+        .unwrap();
+    assert!(out_global.status.success());
+    let opencode_global: Value = serde_json::from_str(
+        &fs::read_to_string(fake_home.path().join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opencode_global["mcp"]["servers"]["lattice"]["type"], "local");
 }
 
 #[test]

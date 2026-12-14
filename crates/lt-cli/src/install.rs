@@ -16,6 +16,7 @@ pub enum AgentTarget {
     VsCode,
     Gemini,
     Windsurf,
+    OpenCode,
     All,
 }
 
@@ -23,6 +24,7 @@ pub enum AgentTarget {
 enum ConfigFormat {
     JsonMcpServers,
     JsonVsCodeServers,
+    JsonOpenCode,
     CodexToml,
 }
 
@@ -43,7 +45,7 @@ pub struct InstallReport {
 }
 
 pub fn supported_agents_help() -> &'static str {
-    "claude (claude-code), cursor, antigravity, codex, vscode (copilot), gemini, windsurf, all"
+    "claude (claude-code), cursor, antigravity, codex, vscode (copilot), gemini, windsurf, opencode, all"
 }
 
 pub fn parse_agent(name: &str) -> Result<AgentTarget, String> {
@@ -55,6 +57,7 @@ pub fn parse_agent(name: &str) -> Result<AgentTarget, String> {
         "vscode" | "vs-code" | "copilot" => Ok(AgentTarget::VsCode),
         "gemini" | "gemini-cli" => Ok(AgentTarget::Gemini),
         "windsurf" => Ok(AgentTarget::Windsurf),
+        "opencode" | "open-code" => Ok(AgentTarget::OpenCode),
         "all" => Ok(AgentTarget::All),
         other => Err(format!(
             "Unknown agent '{other}'. Supported agents: {}",
@@ -126,6 +129,13 @@ fn target_spec(
             ConfigFormat::JsonMcpServers,
             false,
         ),
+        AgentTarget::OpenCode => (
+            "opencode",
+            "opencode.json",
+            ".config/opencode/opencode.json",
+            ConfigFormat::JsonOpenCode,
+            false,
+        ),
         AgentTarget::All => unreachable!("All expands into concrete agents"),
     };
 
@@ -150,32 +160,58 @@ fn render_json_config(
         _ => Map::new(),
     };
 
-    let (servers_key, entry) = match format {
-        ConfigFormat::JsonMcpServers => (
-            "mcpServers",
-            json!({
-                "command": bin_cmd,
-                "args": ["mcp"]
-            }),
-        ),
-        ConfigFormat::JsonVsCodeServers => (
-            "servers",
-            json!({
-                "type": "stdio",
-                "command": bin_cmd,
-                "args": ["mcp"]
-            }),
-        ),
+    match format {
+        ConfigFormat::JsonMcpServers => {
+            let servers_obj = root
+                .entry("mcpServers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("Expected 'mcpServers' to be a JSON object")?;
+            servers_obj.insert(
+                "lattice".to_string(),
+                json!({
+                    "command": bin_cmd,
+                    "args": ["mcp"]
+                }),
+            );
+        }
+        ConfigFormat::JsonVsCodeServers => {
+            let servers_obj = root
+                .entry("servers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("Expected 'servers' to be a JSON object")?;
+            servers_obj.insert(
+                "lattice".to_string(),
+                json!({
+                    "type": "stdio",
+                    "command": bin_cmd,
+                    "args": ["mcp"]
+                }),
+            );
+        }
+        ConfigFormat::JsonOpenCode => {
+            let mcp_obj = root
+                .entry("mcp".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("Expected 'mcp' to be a JSON object")?;
+            let servers_obj = mcp_obj
+                .entry("servers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("Expected 'mcp.servers' to be a JSON object")?;
+            servers_obj.insert(
+                "lattice".to_string(),
+                json!({
+                    "type": "local",
+                    "command": [bin_cmd, "mcp"],
+                    "enabled": true
+                }),
+            );
+        }
         ConfigFormat::CodexToml => unreachable!(),
-    };
-
-    let servers_val = root
-        .entry(servers_key.to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let servers_obj = servers_val
-        .as_object_mut()
-        .ok_or_else(|| format!("Expected '{servers_key}' to be a JSON object"))?;
-    servers_obj.insert("lattice".to_string(), entry);
+    }
 
     let mut out = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("Failed to serialize JSON config: {e}"))?;
@@ -317,6 +353,7 @@ pub fn run_install(
             AgentTarget::VsCode,
             AgentTarget::Gemini,
             AgentTarget::Windsurf,
+            AgentTarget::OpenCode,
         ],
         single => vec![single],
     };
@@ -330,7 +367,9 @@ pub fn run_install(
         let (label, path, format) = target_spec(*a, repo_root, global, custom_path)?;
         let existing = fs::read_to_string(&path).ok();
         let rendered = match format {
-            ConfigFormat::JsonMcpServers | ConfigFormat::JsonVsCodeServers => {
+            ConfigFormat::JsonMcpServers
+            | ConfigFormat::JsonVsCodeServers
+            | ConfigFormat::JsonOpenCode => {
                 render_json_config(existing.as_deref(), format, bin_cmd)?
             }
             ConfigFormat::CodexToml => render_codex_toml(existing.as_deref(), bin_cmd),
@@ -338,7 +377,9 @@ pub fn run_install(
         let changed = write_if_changed(&path, &rendered, dry_run)?;
         let fmt_name = match format {
             ConfigFormat::CodexToml => "toml",
-            ConfigFormat::JsonMcpServers | ConfigFormat::JsonVsCodeServers => "json",
+            ConfigFormat::JsonMcpServers
+            | ConfigFormat::JsonVsCodeServers
+            | ConfigFormat::JsonOpenCode => "json",
         };
         targets.push(InstalledTarget {
             agent: label.to_string(),

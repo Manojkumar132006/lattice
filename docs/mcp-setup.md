@@ -27,7 +27,7 @@ lt --version
 The fastest way to register `lt mcp` (and optionally the `PreToolUse` hook) is:
 
 ```bash
-lt install --agent claude --with-hook   # or: cursor, antigravity, codex, vscode, gemini, windsurf, all
+lt install --agent claude --with-hook   # or: cursor, antigravity, codex, vscode, gemini, windsurf, opencode, all
 ```
 
 *(Supports `--global` for user-level configs, `--bin <path>` for GUI PATH overrides, `--path <file>`, and `--dry-run`.)*
