@@ -1,24 +1,24 @@
 class Lattice < Formula
   desc "AI-native, Git-compatible Super VCS (lt CLI)"
   homepage "https://github.com/Manojkumar132006/lattice"
-  version "0.3.0"
+  version "0.3.1"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
     on_arm do
       url "https://github.com/Manojkumar132006/lattice/releases/download/v#{version}/lattice-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "2d9753e348620f53a8c6426a5a218f18665d924afb0312cd5d5e9ec62efd7189"
+      sha256 "b036a7af2c3222ac737e1dbbbe2d77911161f56a3bca2a397aa642290f06509a"
     end
     on_intel do
       url "https://github.com/Manojkumar132006/lattice/releases/download/v#{version}/lattice-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "af8fcbefbae083d16b9f954da0b4b4ec95b1b34fbfc8d59ba741723199e84920"
+      sha256 "8005e4e2728e8e0c3fc5099a2c1e9c3e2ad28421ee7c3de73b6d62a22c7b4b46"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/Manojkumar132006/lattice/releases/download/v#{version}/lattice-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "bad94b19f81624d64a9856f9ab9d3257393475700d671698cf2802d37cf1ec97"
+      sha256 "b57cdee9485c30451ec4aec4133405404664fc62db32e869fddb50db908b80a2"
     end
   end
 
