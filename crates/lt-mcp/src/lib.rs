@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -273,6 +274,172 @@ impl McpServer {
         );
     }
 
+    fn resolve_gitpunk_url(args: &Value, root: &Path) -> Option<String> {
+        if let Some(u) = args
+            .get("gitpunk_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(u.to_string());
+        }
+        if let Ok(u) = std::env::var("GITPUNK_URL") {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let cfg = root.join(".lt").join("gitpunk.json");
+        if let Ok(raw) = fs::read_to_string(cfg) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(u) = val
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(u.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn http_get_json(base_url: &str, path_and_query: &str) -> Result<Value, String> {
+        let host_port = base_url
+            .trim()
+            .strip_prefix("http://")
+            .unwrap_or(base_url.trim())
+            .trim_end_matches('/');
+        let mut stream = TcpStream::connect(host_port)
+            .map_err(|e| format!("Failed to connect to gitpunk at {host_port}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+        let mut raw = String::new();
+        stream
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("HTTP read failed: {e}"))?;
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .ok_or_else(|| "Malformed HTTP response from gitpunk".to_string())?;
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON from gitpunk: {e}"))
+    }
+
+    fn query_gitpunk_cross_repo(base_url: &str, query: &str, limit: usize) -> Option<String> {
+        let q_enc = url_encode(query);
+        let sym_val = Self::http_get_json(
+            base_url,
+            &format!("/api/v1/symbols?q={q_enc}&limit={limit}"),
+        )
+        .ok()?;
+        let br_val = Self::http_get_json(
+            base_url,
+            &format!("/api/v1/blast-radius?symbol={q_enc}&depth=3"),
+        )
+        .ok();
+
+        let mut lines = Vec::new();
+        if let Some(arr) = sym_val.get("symbols").and_then(|v| v.as_array()) {
+            if !arr.is_empty() {
+                lines.push("// Cross-Repo (gitpunk) Symbols:".to_string());
+                for s in arr {
+                    lines.push(format!(
+                        "- [{}::{}] {} ({}) — {}",
+                        s["repo_id"].as_str().unwrap_or("?"),
+                        s["file_path"].as_str().unwrap_or("?"),
+                        s["name"].as_str().unwrap_or("?"),
+                        s["kind"].as_str().unwrap_or("?"),
+                        s["signature"].as_str().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+        if let Some(br) = br_val {
+            let repos = br
+                .get("impacted_repos")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let edges = br
+                .get("impacted_edges")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !repos.is_empty() || !edges.is_empty() {
+                lines.push(format!(
+                    "// Cross-Repo Blast Radius (impacted repos: {}):",
+                    if repos.is_empty() { "none" } else { &repos }
+                ));
+                for e in edges.iter().take(15) {
+                    lines.push(format!(
+                        "  -> [{}::{}] {} calls {}",
+                        e["repo_id"].as_str().unwrap_or("?"),
+                        e["caller_file"].as_str().unwrap_or("?"),
+                        e["caller_name"].as_str().unwrap_or("?"),
+                        e["callee_name"].as_str().unwrap_or("?"),
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    fn fetch_remote_symbol_slice(
+        base_url: &str,
+        repo_id: &str,
+        symbol_name: &str,
+    ) -> Result<String, String> {
+        let q_enc = url_encode(symbol_name);
+        let r_enc = url_encode(repo_id);
+        let syms = Self::http_get_json(
+            base_url,
+            &format!("/api/v1/symbols?q={q_enc}&repo={r_enc}&limit=5"),
+        )?;
+        let sym = syms
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|s| s["name"].as_str() == Some(symbol_name))
+                    .or_else(|| arr.first())
+            })
+            .ok_or_else(|| format!("Symbol '{symbol_name}' not found in repo '{repo_id}' on gitpunk"))?;
+
+        let file_path = sym["file_path"].as_str().unwrap_or("");
+        let start_byte = sym["start_byte"].as_u64().unwrap_or(0);
+        let end_byte = sym["end_byte"].as_u64().unwrap_or(0);
+        let body_val = Self::http_get_json(
+            base_url,
+            &format!(
+                "/api/v1/symbol-body?repo_id={}&file_path={}&start_byte={}&end_byte={}",
+                url_encode(repo_id),
+                url_encode(file_path),
+                start_byte,
+                end_byte
+            ),
+        )?;
+        let body = body_val["body"].as_str().unwrap_or("");
+        Ok(format!(
+            "// Remote Symbol from gitpunk: {repo_id}::{file_path}\n{body}"
+        ))
+    }
+
     fn format_truncated_list(items: &[String], limit: usize) -> String {
         if items.is_empty() {
             "none".to_string()
@@ -378,7 +545,9 @@ impl McpServer {
                             "limit": { "type": "integer" },
                             "offset": { "type": "integer" },
                             "max_tokens": { "type": "integer" },
-                            "repo_root": { "type": "string" }
+                            "repo_root": { "type": "string" },
+                            "cross_repo": { "type": "boolean" },
+                            "gitpunk_url": { "type": "string" }
                         },
                         "required": ["query"]
                     }
@@ -408,7 +577,9 @@ impl McpServer {
                             "workspace_id": { "type": "string" },
                             "max_tokens": { "type": "integer" },
                             "refresh": { "type": "boolean" },
-                            "repo_root": { "type": "string" }
+                            "repo_root": { "type": "string" },
+                            "repo_id": { "type": "string" },
+                            "gitpunk_url": { "type": "string" }
                         },
                         "required": ["symbol_name"]
                     }
@@ -606,7 +777,13 @@ impl McpServer {
             .unwrap_or(1500)
             .clamp(100, 8000) as usize;
 
+        let cross_repo = args
+            .get("cross_repo")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let root = self.effective_root(args);
+        let gitpunk_url = Self::resolve_gitpunk_url(args, &root);
+
         let store = self.ensure_symbol_index(&root)?;
         let matches = store
             .search_symbols_combined(query, 100)
@@ -614,7 +791,7 @@ impl McpServer {
 
         let total = matches.len();
         if total == 0 || offset >= total {
-            let output = if total == 0 {
+            let mut output = if total == 0 {
                 format!(
                     "No symbols matched query '{query}'. Try a broader keyword (e.g. function or struct name), or run lt_workspace_snapshot if files were recently added."
                 )
@@ -623,6 +800,14 @@ impl McpServer {
                     "No more symbols at offset {offset} for '{query}' (total matches: {total}). Pass offset=0 to view from the beginning."
                 )
             };
+            if (cross_repo || total == 0) && gitpunk_url.is_some() {
+                if let Some(cross_section) =
+                    Self::query_gitpunk_cross_repo(gitpunk_url.as_deref().unwrap(), query, limit)
+                {
+                    output.push('\n');
+                    output.push_str(&cross_section);
+                }
+            }
             let served_tokens = count_bpe_tokens(&output);
             self.record_tool_metric(
                 &root,
@@ -714,6 +899,14 @@ impl McpServer {
             parts.push(format!(
                 "// More results available: pass offset={next_offset} (total={total})"
             ));
+        }
+
+        if cross_repo {
+            if let Some(url) = gitpunk_url.as_deref() {
+                if let Some(cross_section) = Self::query_gitpunk_cross_repo(url, query, limit) {
+                    parts.push(cross_section);
+                }
+            }
         }
 
         let output = parts.join("\n");
@@ -896,6 +1089,16 @@ impl McpServer {
             .ok_or("Missing or empty required argument `symbol_name` for `lt_get_token_slice`. Call `lt_find_symbols(query: ...)` to discover symbol names, then pass `symbol_name` to `lt_get_token_slice`.")?;
 
         let root = self.effective_root(args);
+        if let Some(repo_id) = args
+            .get("repo_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(base_url) = Self::resolve_gitpunk_url(args, &root) {
+                return Self::fetch_remote_symbol_slice(&base_url, repo_id, symbol_name);
+            }
+        }
         let file_path: String = match args
             .get("file_path")
             .and_then(|v| v.as_str())
@@ -1133,6 +1336,23 @@ impl McpServer {
             Err("Missing arguments for `lt_semantic_diff`: provide `workspace_id` or both `old_file` and `new_file` to `lt_semantic_diff`.".to_string())
         }
     }
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
 }
 
 fn percent_decode(input: &str) -> String {
