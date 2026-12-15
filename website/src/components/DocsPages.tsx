@@ -129,21 +129,45 @@ export function McpGuide() {
     <div className="prose">
       <h1>MCP Server & Supported Languages</h1>
       <p>
-        Lattice ships a prefix-cache-aware Model Context Protocol stdio server (<code>lt mcp</code>) exposing{' '}
-        <code>lt_workspace_snapshot</code>, <code>lt_get_symbol_skeleton</code>, <code>lt_get_token_slice</code>,
-        and <code>lt_semantic_diff</code>.
+        Lattice ships a static 6-tool, prefix-cache-aware Model Context Protocol stdio server (<code>lt mcp</code>)
+        exposing <code>lt_workspace_snapshot</code>, <code>lt_find_symbols</code>, <code>lt_get_symbol_skeleton</code>,{' '}
+        <code>lt_get_token_slice</code> (with workspace-biased PageRank ranking), <code>lt_semantic_diff</code>, and{' '}
+        <code>lt_workspace_verify</code>.
       </p>
 
-      <h2>Configure <code>.mcp.json</code></h2>
-      <p>Add the following at your repository root (already included in the Lattice repository):</p>
+      <h2>One-Command Harness Install</h2>
+      <p>
+        Register <code>lt mcp</code> (and optionally the <code>PreToolUse</code> steering hook) in one command:
+      </p>
+      <CodeBlock
+        code={`lt install --agent claude --with-hook\n# Also supported: cursor, antigravity, codex, vscode, gemini, windsurf, opencode, all\n# Flags: --global, --path <file>, --bin <cmd>, --dry-run, --json`}
+        language="bash"
+        label="shell"
+      />
+
+      <h2>Manual <code>.mcp.json</code> Configuration</h2>
+      <p>Or add the following at your repository root (already included in the Lattice repository):</p>
       <CodeBlock code={MCP_CONFIG_JSON} language="json" label=".mcp.json" />
 
-      <h2>Inspect Live Session Telemetry</h2>
+      <h2>Opt-in <code>PreToolUse</code> Hook</h2>
       <p>
-        Every MCP call appends exact <code>tiktoken o200k_base</code> token savings to <code>.lt/metrics.jsonl</code>{' '}
-        (gitignored):
+        Use <code>docs/hooks/lt-pretooluse-hook.sh</code> (or pass <code>--with-hook</code> to <code>lt install</code>)
+        to nudge agents away from raw source-file reads and grep toward <code>lt_get_symbol_skeleton</code>,{' '}
+        <code>lt_get_token_slice</code>, and <code>lt_find_symbols</code>, while allowing non-source files through
+        untouched.
       </p>
-      <CodeBlock code={`lt metrics\nlt bench --json`} language="bash" label="shell" />
+
+      <h2>Inspect Live Session Telemetry & Benchmarks</h2>
+      <p>
+        Every MCP call appends exact <code>tiktoken o200k_base</code> token savings and KV prefix-cache stability
+        signals (<code>schema_hash</code>, <code>prefix_stable</code>, <code>cache_hit_eligible</code>) to{' '}
+        <code>.lt/metrics.jsonl</code>:
+      </p>
+      <CodeBlock
+        code={`lt metrics\nlt bench --ab --ab-files 2000\nlt bench --scale`}
+        language="bash"
+        label="shell"
+      />
 
       <h2>Supported Tree-sitter Languages</h2>
       <p>

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import contentJson from './generated/content.json';
 import { DocsPayload, Heading } from './types';
-import { REPO_URL } from './data/siteData';
+import { CLI_COMMANDS, REPO_URL } from './data/siteData';
 import { CommandPalette } from './components/CommandPalette';
 import { MarkdownView } from './components/MarkdownView';
 import { BenchmarkCharts } from './components/BenchmarkCharts';
@@ -41,6 +41,8 @@ const ORDERED_ROUTES: OrderedRoute[] = [
   { route: '/cli', title: 'CLI Reference', section: 'Reference' },
   { route: '/benchmarks', title: 'Benchmarks', section: 'Reference' },
   { route: '/architecture', title: 'Architecture & v1 Spec', section: 'Reference' },
+  ...(docs.releaseDoc ? [{ route: '/releases/v0-3-0', title: 'v0.3.0 Release Notes', section: 'Reference' }] : []),
+  ...(docs.strategyDoc ? [{ route: '/strategy', title: 'Positioning & Roadmap', section: 'Reference' }] : []),
   { route: '/glossary', title: 'Domain Glossary', section: 'Reference' },
   ...docs.adrs.map((adr) => ({
     route: `/adr/${adr.slug}`,
@@ -66,7 +68,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
-  const [latestVersion, setLatestVersion] = useState('v0.2.1');
+  const [latestVersion, setLatestVersion] = useState('v0.3.0');
 
   useEffect(() => {
     setMounted(true);
@@ -107,6 +109,8 @@ export default function App() {
 
   const activeDoc = useMemo(() => {
     if (route === '/architecture') return docs.spec;
+    if (route === '/releases/v0-3-0') return docs.releaseDoc;
+    if (route === '/strategy') return docs.strategyDoc;
     if (route.startsWith('/adr/')) {
       const slug = route.replace('/adr/', '');
       return docs.adrs.find((a) => a.slug === slug) || null;
@@ -193,7 +197,7 @@ export default function App() {
         <div className="sidebar-group-title">Reference</div>
         <button type="button" className="sidebar-link" data-active={route === '/cli'} onClick={() => navigate('/cli')}>
           CLI Reference
-          <span className="sidebar-link-meta">19</span>
+          <span className="sidebar-link-meta">{CLI_COMMANDS.length}</span>
         </button>
         <button
           type="button"
@@ -202,7 +206,9 @@ export default function App() {
           onClick={() => navigate('/benchmarks')}
         >
           Benchmarks
-          <span className="sidebar-link-meta">-78.2%</span>
+          <span className="sidebar-link-meta">
+            -{docs.benchmarks.total ? docs.benchmarks.total.reductionPct : 76.8}%
+          </span>
         </button>
         <button
           type="button"
@@ -212,6 +218,27 @@ export default function App() {
         >
           Architecture & v1 Spec
         </button>
+        {docs.releaseDoc && (
+          <button
+            type="button"
+            className="sidebar-link"
+            data-active={route === '/releases/v0-3-0'}
+            onClick={() => navigate('/releases/v0-3-0')}
+          >
+            v0.3.0 Release Notes
+            <span className="sidebar-link-meta">new</span>
+          </button>
+        )}
+        {docs.strategyDoc && (
+          <button
+            type="button"
+            className="sidebar-link"
+            data-active={route === '/strategy'}
+            onClick={() => navigate('/strategy')}
+          >
+            Positioning & Roadmap
+          </button>
+        )}
         <button
           type="button"
           className="sidebar-link"
@@ -278,8 +305,11 @@ export default function App() {
               repository on every push to <code>main</code>.
             </p>
           </div>
-          <BenchmarkCharts data={docs.benchmarks} />
+          <BenchmarkCharts data={docs.benchmarks} ab={docs.abBenchmarks} />
           <MarkdownView content={docs.benchmarksDoc.content} onNavigate={navigate} />
+          {docs.abBenchmarksDoc && (
+            <MarkdownView content={docs.abBenchmarksDoc.content} onNavigate={navigate} />
+          )}
         </div>
       );
     }

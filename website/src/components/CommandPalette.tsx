@@ -105,6 +105,20 @@ export function CommandPalette({ open, onOpenChange, onNavigate, docs }: Command
                   <Layers size={14} /> Architecture & v1 Spec
                 </span>
               </Command.Item>
+              {docs.releaseDoc && (
+                <Command.Item onSelect={() => go('/releases/v0-3-0')}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <FileText size={14} /> v0.3.0 Release Notes
+                  </span>
+                </Command.Item>
+              )}
+              {docs.strategyDoc && (
+                <Command.Item onSelect={() => go('/strategy')}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <FileText size={14} /> Positioning & Roadmap
+                  </span>
+                </Command.Item>
+              )}
               <Command.Item onSelect={() => go('/glossary')}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <FileText size={14} /> Domain Glossary

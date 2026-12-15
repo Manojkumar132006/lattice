@@ -11,13 +11,14 @@ import {
   YAxis,
 } from 'recharts';
 import NumberFlow from '@number-flow/react';
-import { BenchmarkData } from '../types';
+import { AbBenchmarkSummary, BenchmarkData } from '../types';
 
 interface BenchmarkChartsProps {
   data: BenchmarkData;
+  ab?: AbBenchmarkSummary | null;
 }
 
-export function BenchmarkCharts({ data }: BenchmarkChartsProps) {
+export function BenchmarkCharts({ data, ab }: BenchmarkChartsProps) {
   const [view, setView] = useState<'tokens' | 'pct'>('tokens');
   const total = data.total;
 
@@ -157,6 +158,66 @@ export function BenchmarkCharts({ data }: BenchmarkChartsProps) {
           </ResponsiveContainer>
         </div>
       </div>
+
+      {ab && (
+        <div className="panel-lg" style={{ padding: 20 }}>
+          <div style={{ marginBottom: 16 }}>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
+              v0.3.0 Parallel-Agent A/B ({ab.files.toLocaleString()} Files · {ab.symbols.toLocaleString()} Symbols · 3 Concurrent Agents)
+            </h3>
+            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Measured with <code>lt bench --ab --ab-files {ab.files}</code> and <code>lt bench --scale</code> (Apple Silicon APFS <code>local-apfs-cow</code>).
+            </p>
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+              gap: 12,
+            }}
+          >
+            <div className="panel" style={{ padding: 14 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>3x Workspace Create</div>
+              <div className="font-display" style={{ fontSize: 24, fontWeight: 600, color: 'var(--success)' }}>
+                {(ab.gitWorkspaceCreateMs / ab.ltWorkspaceCreateMs).toFixed(1)}x faster
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                {ab.ltWorkspaceCreateMs} ms vs {ab.gitWorkspaceCreateMs} ms (git worktree)
+              </div>
+            </div>
+
+            <div className="panel" style={{ padding: 14 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>Net Session Tokens</div>
+              <div className="font-display" style={{ fontSize: 24, fontWeight: 600, color: 'var(--success)' }}>
+                -{ab.tokenSavingsPct}%
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                {ab.ltNetTokens.toLocaleString()} vs {ab.gitNetTokens.toLocaleString()} · {ab.kvPrefixStablePct}% KV stable
+              </div>
+            </div>
+
+            <div className="panel" style={{ padding: 14 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>Merge Conflict Rate</div>
+              <div className="font-display" style={{ fontSize: 24, fontWeight: 600, color: 'var(--accent-text)' }}>
+                {ab.ltConflictPct}% vs {ab.gitConflictPct}%
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                {ab.ltPassRatePct}% vs {ab.gitPassRatePct}% clean pass rate
+              </div>
+            </div>
+
+            <div className="panel" style={{ padding: 14 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>1,500-File Scale Gates</div>
+              <div className="font-display" style={{ fontSize: 24, fontWeight: 600, color: 'var(--text-primary)' }}>
+                {ab.scaleIncrementalMs} ms
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                1-file re-index (&lt;50ms) · {ab.scaleCowCloneMs} ms CoW (&lt;1s)
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
