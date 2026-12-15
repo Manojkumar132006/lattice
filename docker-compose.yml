@@ -1,0 +1,23 @@
+services:
+  gitpunk:
+    build:
+      context: .
+      dockerfile: Dockerfile.gitpunk
+    ports:
+      - "7432:7432"
+    volumes:
+      - gitpunk_data:/data/.gitpunk
+    restart: unless-stopped
+
+  gitpunk-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    ports:
+      - "3000:80"
+    depends_on:
+      - gitpunk
+    restart: unless-stopped
+
+volumes:
+  gitpunk_data:

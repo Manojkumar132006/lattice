@@ -150,6 +150,25 @@ fn ingests_refs_lattice_context_and_post_receive_fallback_for_cross_repo_graph()
     let body_resp = srv.handle_http_request("GET", &body_path, "");
     assert_eq!(body_resp.status, 200);
     assert!(body_resp.body.contains("starts_with"), "{}", body_resp.body);
+
+    // List repos, repo tree, and repo file + Symbol Skeleton
+    let repos_resp = srv.handle_http_request("GET", "/api/v1/repos", "");
+    assert_eq!(repos_resp.status, 200);
+    assert!(repos_resp.body.contains("auth-service"), "{}", repos_resp.body);
+    assert!(repos_resp.body.contains("api-gateway"), "{}", repos_resp.body);
+
+    let tree_resp = srv.handle_http_request("GET", "/api/v1/repo/tree?repo_id=auth-service", "");
+    assert_eq!(tree_resp.status, 200);
+    assert!(tree_resp.body.contains("src/lib.rs"), "{}", tree_resp.body);
+
+    let file_resp = srv.handle_http_request(
+        "GET",
+        "/api/v1/repo/file?repo_id=auth-service&path=src/lib.rs",
+        "",
+    );
+    assert_eq!(file_resp.status, 200);
+    assert!(file_resp.body.contains("verify_jwt"), "{}", file_resp.body);
+    assert!(file_resp.body.contains("skeleton"), "{}", file_resp.body);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

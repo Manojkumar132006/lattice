@@ -297,6 +297,101 @@ impl GitpunkServer {
         })
     }
 
+    /// Lists tracked file paths at `HEAD` for a hosted repository.
+    pub fn list_repo_tree(&self, repo_id: &str) -> Result<Vec<String>, ServerError> {
+        let repo_path = {
+            let graph = self
+                .graph
+                .lock()
+                .map_err(|_| ServerError::Storage("graph lock poisoned".to_string()))?;
+            graph
+                .repo_path(repo_id)?
+                .ok_or_else(|| ServerError::Storage(format!("unknown repo_id '{repo_id}'")))?
+        };
+        let out = Command::new("git")
+            .current_dir(repo_path)
+            .args(["ls-tree", "-r", "--name-only", "HEAD"])
+            .output()?;
+        if !out.status.success() {
+            return Err(ServerError::Storage("failed to list git tree".to_string()));
+        }
+        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Reads a file at `HEAD` and computes its AST Symbol Skeleton + symbols on demand.
+    pub fn get_repo_file(
+        &self,
+        repo_id: &str,
+        file_path: &str,
+    ) -> Result<serde_json::Value, ServerError> {
+        if file_path.is_empty() || file_path.contains("..") || file_path.starts_with('/') {
+            return Err(ServerError::Storage("invalid file_path".to_string()));
+        }
+        let repo_path = {
+            let graph = self
+                .graph
+                .lock()
+                .map_err(|_| ServerError::Storage("graph lock poisoned".to_string()))?;
+            graph
+                .repo_path(repo_id)?
+                .ok_or_else(|| ServerError::Storage(format!("unknown repo_id '{repo_id}'")))?
+        };
+        let out = Command::new("git")
+            .current_dir(repo_path)
+            .args(["show", &format!("HEAD:{file_path}")])
+            .output()?;
+        if !out.status.success() {
+            return Err(ServerError::Storage(format!(
+                "failed to read {file_path} at HEAD"
+            )));
+        }
+        let content = String::from_utf8_lossy(&out.stdout).into_owned();
+        let lang = detect_language(file_path);
+        let (skeleton, symbols) = if let Some(l) = lang {
+            let engine = AstEngine::new();
+            let skel = engine
+                .extract_skeleton(file_path, &content, l)
+                .skeleton_code;
+            let syms = engine
+                .extract_index_data(file_path, &content, l)
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|i| {
+                            json!({
+                                "name": i.symbol.name,
+                                "kind": format!("{:?}", i.symbol.kind),
+                                "signature": i.symbol.signature,
+                                "is_exported": i.symbol.is_exported,
+                                "start_line": i.start_line,
+                                "end_line": i.end_line,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (Some(skel), syms)
+        } else {
+            (None, Vec::new())
+        };
+
+        Ok(json!({
+            "repo_id": repo_id,
+            "file_path": file_path,
+            "language": lang.map(|l| format!("{l:?}")),
+            "content": content,
+            "skeleton": skeleton,
+            "symbols": symbols,
+        }))
+    }
+
     /// Fetches a symbol's implementation body on demand from the hosted repository's `HEAD`.
     pub fn fetch_symbol_body(
         &self,
@@ -354,6 +449,11 @@ impl GitpunkServer {
     pub fn handle_http_request(&self, method: &str, raw_path: &str, body: &str) -> HttpResponse {
         let (path, params) = Self::parse_query_params(raw_path);
         match (method, path) {
+            ("OPTIONS", _) => HttpResponse {
+                status: 204,
+                content_type: "application/json",
+                body: String::new(),
+            },
             ("GET", "/health") => HttpResponse {
                 status: 200,
                 content_type: "application/json",
@@ -413,6 +513,58 @@ impl GitpunkServer {
                     },
                     Err(e) => HttpResponse {
                         status: 500,
+                        content_type: "application/json",
+                        body: json!({ "error": e.to_string() }).to_string(),
+                    },
+                }
+            }
+            ("GET", "/api/v1/repos") => {
+                let Ok(graph) = self.graph.lock() else {
+                    return HttpResponse {
+                        status: 500,
+                        content_type: "application/json",
+                        body: json!({ "error": "graph lock poisoned" }).to_string(),
+                    };
+                };
+                match graph.list_repos() {
+                    Ok(repos) => HttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: json!({ "repos": repos }).to_string(),
+                    },
+                    Err(e) => HttpResponse {
+                        status: 500,
+                        content_type: "application/json",
+                        body: json!({ "error": e.to_string() }).to_string(),
+                    },
+                }
+            }
+            ("GET", "/api/v1/repo/tree") => {
+                let repo_id = params.get("repo_id").map(String::as_str).unwrap_or("");
+                match self.list_repo_tree(repo_id) {
+                    Ok(files) => HttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: json!({ "repo_id": repo_id, "files": files }).to_string(),
+                    },
+                    Err(e) => HttpResponse {
+                        status: 404,
+                        content_type: "application/json",
+                        body: json!({ "error": e.to_string() }).to_string(),
+                    },
+                }
+            }
+            ("GET", "/api/v1/repo/file") => {
+                let repo_id = params.get("repo_id").map(String::as_str).unwrap_or("");
+                let file_path = params.get("path").map(String::as_str).unwrap_or("");
+                match self.get_repo_file(repo_id, file_path) {
+                    Ok(payload) => HttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: payload.to_string(),
+                    },
+                    Err(e) => HttpResponse {
+                        status: 404,
                         content_type: "application/json",
                         body: json!({ "error": e.to_string() }).to_string(),
                     },
@@ -539,7 +691,7 @@ impl GitpunkServer {
                 _ => "OK",
             };
             let wire = format!(
-                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{}",
                 resp.status,
                 resp.content_type,
                 resp.body.len(),

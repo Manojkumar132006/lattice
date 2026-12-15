@@ -8,6 +8,15 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSummary {
+    pub repo_id: String,
+    pub repo_path: String,
+    pub updated_at: i64,
+    pub symbols_count: usize,
+    pub edges_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossRepoSymbol {
     pub repo_id: String,
     pub symbol_id: String,
@@ -157,6 +166,28 @@ impl ContextGraphDb {
 
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<RepoSummary>, ServerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.repo_id, r.repo_path, r.updated_at,
+                    (SELECT COUNT(*) FROM repo_symbols s WHERE s.repo_id = r.repo_id) AS symbols_count,
+                    (SELECT COUNT(*) FROM repo_edges e WHERE e.repo_id = r.repo_id) AS edges_count
+             FROM repos r
+             ORDER BY r.updated_at DESC, r.repo_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let sym_cnt: i64 = row.get(3)?;
+            let edge_cnt: i64 = row.get(4)?;
+            Ok(RepoSummary {
+                repo_id: row.get(0)?,
+                repo_path: row.get(1)?,
+                updated_at: row.get(2)?,
+                symbols_count: sym_cnt.max(0) as usize,
+                edges_count: edge_cnt.max(0) as usize,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(ServerError::from)
     }
 
     pub fn repo_path(&self, repo_id: &str) -> Result<Option<String>, ServerError> {
