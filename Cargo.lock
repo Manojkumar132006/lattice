@@ -535,6 +535,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gitpunk"
+version = "0.3.1"
+dependencies = [
+ "clap",
+ "lt-ast",
+ "lt-core",
+ "lt-git",
+ "lt-mcp",
+ "lt-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "gix"
 version = "0.70.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1532,20 +1550,6 @@ dependencies = [
  "lt-store",
  "tempfile",
  "thiserror",
-]
-
-[[package]]
-name = "lt-server"
-version = "0.3.1"
-dependencies = [
- "lt-core",
- "lt-mcp",
- "lt-store",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
