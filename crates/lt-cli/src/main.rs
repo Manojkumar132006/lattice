@@ -90,9 +90,9 @@ enum Commands {
         /// Override the target config file path
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Command or binary path to register for `lt`
-        #[arg(long, default_value = "lt")]
-        bin: String,
+        /// Command or binary path to register for `lt` (defaults to current `lt` executable path)
+        #[arg(long)]
+        bin: Option<String>,
         /// Also install the opt-in PreToolUse hook to steer raw reads/grep toward `lt`
         #[arg(long)]
         with_hook: bool,
@@ -570,7 +570,7 @@ async fn main() -> anyhow::Result<()> {
                 &agent,
                 global,
                 path.as_deref(),
-                &bin,
+                bin.as_deref(),
                 with_hook,
                 dry_run,
                 json,
