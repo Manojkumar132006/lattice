@@ -92,6 +92,12 @@ lt --version
   cargo install --path crates/lt-cli --force
   ```
 
+### Install with an AI Agent
+
+Paste this prompt into **Claude Code**, **Antigravity**, **Cursor**, **Codex**, or any coding agent with terminal access:
+
+> Install Lattice (`lt`) for my OS (`brew install Manojkumar132006/tap/lattice` on macOS/Linux, or `irm https://raw.githubusercontent.com/Manojkumar132006/lattice/main/install.ps1 | iex` on Windows), verify `lt --version`, run `lt init` in this repository, and configure my agent harness with `lt install --agent <antigravity|claude|cursor|codex|vscode|gemini|windsurf|opencode|all> --global --with-hook`.
+
 ---
 
 ## How to Use
@@ -153,11 +159,17 @@ lt ws promote auth-refactor --to main
 
 ### 6. Connect your AI harness via MCP
 
-Lattice ships a prefix-cache-aware Model Context Protocol server (`lt mcp`) exposing `lt_workspace_snapshot`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, and `lt_workspace_verify`.
+Lattice ships a prefix-cache-aware Model Context Protocol server (`lt mcp`) exposing `lt_workspace_snapshot`, `lt_find_symbols`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`, and `lt_workspace_verify`.
 
-See **[docs/mcp-setup.md](docs/mcp-setup.md)** for copy-paste configs for **Claude Code**, **Cursor**, **Antigravity**, and **Codex**.
+Auto-configure your harness (MCP server, workflow rules, and optional `PreToolUse` hook) with one command:
 
-Add `.mcp.json` at your repository root (already included in this repo):
+```bash
+lt install --agent antigravity --global --with-hook   # or: claude, cursor, codex, vscode, gemini, windsurf, opencode, all
+```
+
+See **[docs/mcp-setup.md](docs/mcp-setup.md)** for manual configs for **Claude Code**, **Cursor**, **Antigravity**, and **Codex**.
+
+Or add `.mcp.json` at your repository root (already included in this repo):
 
 ```json
 {
