@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use telemetry::{record_metric, MetricEvent};
@@ -36,7 +37,8 @@ pub struct JsonRpcResponse {
 }
 
 pub struct McpServer {
-    repo_root: PathBuf,
+    repo_root: Mutex<PathBuf>,
+    supports_roots: AtomicBool,
     /// Tracks previously served outputs (`cache_key -> SHA-256`) so unchanged
     /// repeat calls emit compact reversible stubs (KV prefix-cache preservation).
     served_cache: Mutex<BTreeMap<String, ObjectHash>>,
@@ -52,7 +54,8 @@ impl Default for McpServer {
 impl McpServer {
     pub fn new() -> Self {
         Self {
-            repo_root: PathBuf::from("."),
+            repo_root: Mutex::new(PathBuf::from(".")),
+            supports_roots: AtomicBool::new(false),
             served_cache: Mutex::new(BTreeMap::new()),
             initial_schema_hash: Self::tools_schema_hash(),
         }
@@ -60,9 +63,81 @@ impl McpServer {
 
     pub fn with_root(repo_root: impl AsRef<Path>) -> Self {
         Self {
-            repo_root: repo_root.as_ref().to_path_buf(),
+            repo_root: Mutex::new(repo_root.as_ref().to_path_buf()),
+            supports_roots: AtomicBool::new(false),
             served_cache: Mutex::new(BTreeMap::new()),
             initial_schema_hash: Self::tools_schema_hash(),
+        }
+    }
+
+    fn current_root(&self) -> PathBuf {
+        self.repo_root.lock().unwrap().clone()
+    }
+
+    fn set_current_root(&self, root: PathBuf) {
+        *self.repo_root.lock().unwrap() = root;
+    }
+
+    fn uri_to_path(uri: &str) -> Option<PathBuf> {
+        let raw = uri
+            .strip_prefix("file://localhost")
+            .or_else(|| uri.strip_prefix("file://"))?;
+        let decoded = percent_decode(raw);
+        #[cfg(windows)]
+        let decoded = {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+                decoded[1..].to_string()
+            } else {
+                decoded
+            }
+        };
+        Some(PathBuf::from(decoded))
+    }
+
+    fn effective_root(&self, args: &Value) -> PathBuf {
+        if let Some(explicit) = args
+            .get("repo_root")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(explicit);
+        }
+
+        let current = self.current_root();
+        if current.join(".lt").exists() {
+            return current;
+        }
+
+        for key in ["file_path", "old_file", "new_file"] {
+            if let Some(p_str) = args.get(key).and_then(|v| v.as_str()) {
+                let p = Path::new(p_str);
+                if p.is_absolute() {
+                    let mut cur = p.parent();
+                    while let Some(dir) = cur {
+                        if dir.join(".lt").exists() {
+                            return dir.to_path_buf();
+                        }
+                        cur = dir.parent();
+                    }
+                }
+            }
+        }
+
+        current
+    }
+
+    fn apply_roots_from_value(&self, val: &Value) {
+        if let Some(roots) = val.get("roots").and_then(|v| v.as_array()) {
+            for r in roots {
+                if let Some(uri) = r.get("uri").and_then(|v| v.as_str()) {
+                    if let Some(path) = Self::uri_to_path(uri) {
+                        self.set_current_root(path);
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -101,6 +176,7 @@ impl McpServer {
 
     fn record_tool_metric(
         &self,
+        repo_root: &Path,
         tool: &str,
         target: String,
         raw_tokens: usize,
@@ -111,7 +187,7 @@ impl McpServer {
         let schema_hash = Self::tools_schema_hash();
         let prefix_stable = schema_hash == self.initial_schema_hash;
         record_metric(
-            &self.repo_root,
+            repo_root,
             &MetricEvent {
                 tool: tool.to_string(),
                 target,
@@ -140,6 +216,50 @@ impl McpServer {
         }
     }
 
+    /// Processes a single incoming JSON-RPC line (request, notification, or client response)
+    /// and returns any outbound JSON-RPC messages to write to stdout.
+    pub fn process_incoming_line(&self, line: &str) -> Vec<Value> {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+
+        if val.get("method").is_some() {
+            let Ok(req) = serde_json::from_value::<JsonRpcRequest>(val) else {
+                return Vec::new();
+            };
+            let method = req.method.clone();
+            let mut out = Vec::new();
+            if let Some(resp) = self.handle_request(req) {
+                if let Ok(v) = serde_json::to_value(resp) {
+                    out.push(v);
+                }
+            }
+            let should_request_roots = (method == "notifications/initialized"
+                && self.supports_roots.load(Ordering::Relaxed))
+                || method == "notifications/roots/list_changed";
+            if should_request_roots {
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "id": "lt-roots-1",
+                    "method": "roots/list"
+                }));
+            }
+            return out;
+        }
+
+        if val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("lt-roots-"))
+        {
+            if let Some(result) = val.get("result") {
+                self.apply_roots_from_value(result);
+            }
+        }
+
+        Vec::new()
+    }
+
     /// Runs a stdio-based JSON-RPC MCP server loop.
     pub async fn run_stdio(&self) -> io::Result<()> {
         let stdin = io::stdin();
@@ -152,12 +272,10 @@ impl McpServer {
                 continue;
             }
 
-            if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(&line) {
-                if let Some(resp) = self.handle_request(req) {
-                    let out = serde_json::to_string(&resp).unwrap();
-                    writeln!(stdout, "{}", out)?;
-                    stdout.flush()?;
-                }
+            for msg in self.process_incoming_line(&line) {
+                let out = serde_json::to_string(&msg).unwrap();
+                writeln!(stdout, "{}", out)?;
+                stdout.flush()?;
             }
         }
         Ok(())
@@ -173,7 +291,8 @@ impl McpServer {
                         "type": "object",
                         "properties": {
                             "workspace_id": { "type": "string" },
-                            "message": { "type": "string" }
+                            "message": { "type": "string" },
+                            "repo_root": { "type": "string" }
                         },
                         "required": ["workspace_id"]
                     }
@@ -187,7 +306,8 @@ impl McpServer {
                             "query": { "type": "string" },
                             "limit": { "type": "integer" },
                             "offset": { "type": "integer" },
-                            "max_tokens": { "type": "integer" }
+                            "max_tokens": { "type": "integer" },
+                            "repo_root": { "type": "string" }
                         },
                         "required": ["query"]
                     }
@@ -200,7 +320,8 @@ impl McpServer {
                         "properties": {
                             "file_path": { "type": "string" },
                             "exported_only": { "type": "boolean" },
-                            "refresh": { "type": "boolean" }
+                            "refresh": { "type": "boolean" },
+                            "repo_root": { "type": "string" }
                         },
                         "required": ["file_path"]
                     }
@@ -215,7 +336,8 @@ impl McpServer {
                             "symbol_name": { "type": "string" },
                             "workspace_id": { "type": "string" },
                             "max_tokens": { "type": "integer" },
-                            "refresh": { "type": "boolean" }
+                            "refresh": { "type": "boolean" },
+                            "repo_root": { "type": "string" }
                         },
                         "required": ["symbol_name"]
                     }
@@ -228,7 +350,8 @@ impl McpServer {
                         "properties": {
                             "workspace_id": { "type": "string" },
                             "old_file": { "type": "string" },
-                            "new_file": { "type": "string" }
+                            "new_file": { "type": "string" },
+                            "repo_root": { "type": "string" }
                         }
                     }
                 },
@@ -239,7 +362,8 @@ impl McpServer {
                         "type": "object",
                         "properties": {
                             "workspace_id": { "type": "string" },
-                            "command": { "type": "string" }
+                            "command": { "type": "string" },
+                            "repo_root": { "type": "string" }
                         },
                         "required": ["workspace_id"]
                     }
@@ -250,28 +374,54 @@ impl McpServer {
 
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         match req.method.as_str() {
-            "notifications/initialized" => None,
+            "notifications/initialized" | "notifications/roots/list_changed" => None,
             "ping" => Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id: req.id,
                 result: Some(json!({})),
                 error: None,
             }),
-            "initialize" => Some(JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": {
-                        "name": "lattice-mcp",
-                        "version": "0.1.0"
-                    },
-                    "capabilities": {
-                        "tools": {}
+            "initialize" => {
+                if let Some(params) = req.params.as_ref() {
+                    if params
+                        .get("capabilities")
+                        .and_then(|c| c.get("roots"))
+                        .is_some()
+                    {
+                        self.supports_roots.store(true, Ordering::Relaxed);
                     }
-                })),
-                error: None,
-            }),
+                    if let Some(uri) = params
+                        .get("workspaceFolders")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|f| f.get("uri"))
+                        .and_then(|u| u.as_str())
+                        .or_else(|| params.get("rootUri").and_then(|u| u.as_str()))
+                    {
+                        if let Some(path) = Self::uri_to_path(uri) {
+                            self.set_current_root(path);
+                        }
+                    } else if let Some(root_path) = params.get("rootPath").and_then(|p| p.as_str())
+                    {
+                        self.set_current_root(PathBuf::from(root_path));
+                    }
+                }
+                Some(JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(json!({
+                        "protocolVersion": "2024-11-05",
+                        "serverInfo": {
+                            "name": "lattice-mcp",
+                            "version": "0.1.0"
+                        },
+                        "capabilities": {
+                            "tools": {}
+                        }
+                    })),
+                    error: None,
+                })
+            }
             "tools/list" => Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id: req.id,
@@ -340,21 +490,21 @@ impl McpServer {
         }
     }
 
-    fn resolve_path(&self, rel_or_abs: &str) -> PathBuf {
+    fn resolve_path(repo_root: &Path, rel_or_abs: &str) -> PathBuf {
         let p = Path::new(rel_or_abs);
         if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.repo_root.join(p)
+            repo_root.join(p)
         }
     }
 
-    fn ensure_symbol_index(&self) -> Result<WorkspaceStore, String> {
-        let store = WorkspaceStore::open(self.repo_root.join(".lt"))
+    fn ensure_symbol_index(&self, repo_root: &Path) -> Result<WorkspaceStore, String> {
+        let store = WorkspaceStore::open(repo_root.join(".lt"))
             .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
         if !SymbolIndex::exists_on_disk(store.lt_root()) {
             store
-                .snapshot_directory(&self.repo_root)
+                .snapshot_directory(repo_root)
                 .map_err(|e| format!("Failed to build symbol index: {e}"))?;
         }
         Ok(store)
@@ -381,7 +531,8 @@ impl McpServer {
             .unwrap_or(1500)
             .clamp(100, 8000) as usize;
 
-        let store = self.ensure_symbol_index()?;
+        let root = self.effective_root(args);
+        let store = self.ensure_symbol_index(&root)?;
         let matches = store
             .search_symbols_combined(query, 100)
             .map_err(|e| format!("Symbol search failed: {e}"))?;
@@ -399,6 +550,7 @@ impl McpServer {
             };
             let served_tokens = count_bpe_tokens(&output);
             self.record_tool_metric(
+                &root,
                 "lt_find_symbols",
                 query.to_string(),
                 0,
@@ -492,11 +644,12 @@ impl McpServer {
         let output = parts.join("\n");
         let raw_tokens: usize = matched_files
             .iter()
-            .filter_map(|rel| fs::read_to_string(self.resolve_path(rel)).ok())
+            .filter_map(|rel| fs::read_to_string(Self::resolve_path(&root, rel)).ok())
             .map(|src| count_bpe_tokens(src.as_str()))
             .sum();
         let served_tokens = count_bpe_tokens(&output);
         self.record_tool_metric(
+            &root,
             "lt_find_symbols",
             query.to_string(),
             raw_tokens,
@@ -521,13 +674,15 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("mcp-snapshot");
 
-        let store = WorkspaceStore::open(self.repo_root.join(".lt"))
+        let root = self.effective_root(args);
+        let store = WorkspaceStore::open(root.join(".lt"))
             .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
         let ws = store
-            .record_snapshot(&self.repo_root, ws_id, message)
+            .record_snapshot(&root, ws_id, message)
             .map_err(|e| format!("Snapshot failed: {e}"))?;
 
         self.record_tool_metric(
+            &root,
             "lt_workspace_snapshot",
             ws_id.to_string(),
             0,
@@ -561,7 +716,8 @@ impl McpServer {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let full_path = self.resolve_path(file_path);
+        let root = self.effective_root(args);
+        let full_path = Self::resolve_path(&root, file_path);
         let source = fs::read_to_string(&full_path).map_err(|e| {
             format!(
                 "Failed to read '{}' ({e}). Call `lt_find_symbols(query: ...)` to discover valid file paths instead of raw read_file/grep.",
@@ -586,7 +742,7 @@ impl McpServer {
             raw_tokens.saturating_sub(skel_tokens),
             skel.skeleton_code
         );
-        let cache_key = format!("skeleton:{file_path}:exported={exported_only}");
+        let cache_key = format!("skeleton:{}:{file_path}:exported={exported_only}", root.display());
         let (output, was_stubbed) = self.apply_reversible_stub(&cache_key, full_output, refresh);
         let served_tokens = if was_stubbed {
             count_bpe_tokens(&output)
@@ -595,6 +751,7 @@ impl McpServer {
         };
 
         self.record_tool_metric(
+            &root,
             "lt_get_symbol_skeleton",
             file_path.to_string(),
             raw_tokens,
@@ -618,13 +775,15 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("cargo test --workspace");
 
-        let store = WorkspaceStore::open(self.repo_root.join(".lt"))
+        let root = self.effective_root(args);
+        let store = WorkspaceStore::open(root.join(".lt"))
             .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
         let backend = LocalCowBackend::new();
-        let (gate, res) = verify_workspace(&store, &backend, &self.repo_root, ws_id, command)
+        let (gate, res) = verify_workspace(&store, &backend, &root, ws_id, command)
             .map_err(|e| format!("Verification failed: {e}"))?;
 
         self.record_tool_metric(
+            &root,
             "lt_workspace_verify",
             ws_id.to_string(),
             0,
@@ -661,6 +820,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .ok_or("Missing or empty required argument `symbol_name` for `lt_get_token_slice`. Call `lt_find_symbols(query: ...)` to discover symbol names, then pass `symbol_name` to `lt_get_token_slice`.")?;
 
+        let root = self.effective_root(args);
         let file_path: String = match args
             .get("file_path")
             .and_then(|v| v.as_str())
@@ -669,7 +829,7 @@ impl McpServer {
         {
             Some(p) => p.to_string(),
             None => {
-                let store = self.ensure_symbol_index()?;
+                let store = self.ensure_symbol_index(&root)?;
                 let hits = store
                     .find_symbols_by_name(symbol_name)
                     .map_err(|e| format!("Symbol index error: {e}"))?;
@@ -696,7 +856,7 @@ impl McpServer {
             }
         };
 
-        let full_path = self.resolve_path(&file_path);
+        let full_path = Self::resolve_path(&root, &file_path);
         let source = fs::read_to_string(&full_path).map_err(|e| {
             format!(
                 "Failed to read '{}' ({e}). Call `lt_find_symbols(query: \"{symbol_name}\")` or omit `file_path` on `lt_get_token_slice` to resolve it from the persistent index.",
@@ -716,7 +876,7 @@ impl McpServer {
             .map(|n| n.clamp(100, 8000) as usize)
             .unwrap_or(2000);
 
-        let store = self.ensure_symbol_index()?;
+        let store = self.ensure_symbol_index(&root)?;
         let all_symbols = store
             .all_symbols()
             .map_err(|e| format!("Failed to read cached symbols: {e}"))?;
@@ -789,13 +949,14 @@ impl McpServer {
             .get("refresh")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let cache_key = format!("slice:{file_path}::{symbol_name}");
+        let cache_key = format!("slice:{}:{file_path}::{symbol_name}", root.display());
         let (output, _) = self.apply_reversible_stub(&cache_key, rendered, refresh);
 
         let raw_tokens = count_bpe_tokens(&source);
         let served_tokens = count_bpe_tokens(&output);
 
         self.record_tool_metric(
+            &root,
             "lt_get_token_slice",
             format!("{file_path}::{symbol_name}"),
             raw_tokens,
@@ -809,9 +970,10 @@ impl McpServer {
 
     fn tool_semantic_diff(&self, args: &Value) -> Result<String, String> {
         let start = Instant::now();
+        let root = self.effective_root(args);
         let engine = AstEngine::new();
         if let Some(ws_id) = args.get("workspace_id").and_then(|v| v.as_str()) {
-            let store = WorkspaceStore::open(self.repo_root.join(".lt"))
+            let store = WorkspaceStore::open(root.join(".lt"))
                 .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
             let report = store
                 .diff_workspace_with_engine(ws_id, &engine)
@@ -843,6 +1005,7 @@ impl McpServer {
             };
             let served_tokens = count_bpe_tokens(&output);
             self.record_tool_metric(
+                &root,
                 "lt_semantic_diff",
                 ws_id.to_string(),
                 served_tokens,
@@ -855,9 +1018,9 @@ impl McpServer {
             args.get("old_file").and_then(|v| v.as_str()),
             args.get("new_file").and_then(|v| v.as_str()),
         ) {
-            let old_src = fs::read_to_string(self.resolve_path(old_f))
+            let old_src = fs::read_to_string(Self::resolve_path(&root, old_f))
                 .map_err(|e| format!("Read error: {e}"))?;
-            let new_src = fs::read_to_string(self.resolve_path(new_f))
+            let new_src = fs::read_to_string(Self::resolve_path(&root, new_f))
                 .map_err(|e| format!("Read error: {e}"))?;
             let lang = detect_language(new_f).unwrap_or(Language::Rust);
             let corpus = [(new_f, new_src.as_str())];
@@ -882,6 +1045,7 @@ impl McpServer {
             let raw_tokens = count_bpe_tokens(&new_src);
             let served_tokens = count_bpe_tokens(&output);
             self.record_tool_metric(
+                &root,
                 "lt_semantic_diff",
                 format!("{old_f}..{new_f}"),
                 raw_tokens,
@@ -894,4 +1058,24 @@ impl McpServer {
             Err("Missing arguments for `lt_semantic_diff`: provide `workspace_id` or both `old_file` and `new_file` to `lt_semantic_diff`.".to_string())
         }
     }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(s, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

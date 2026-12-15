@@ -52,6 +52,7 @@ Prefer Lattice MCP tools (`lt_find_symbols`, `lt_get_symbol_skeleton`, `lt_get_t
 1. **Snapshot before edits:** Call `lt_workspace_snapshot` before editing code in an Agent Workspace.
 2. **Search & slice first:** Use `lt_find_symbols` to locate symbols, `lt_get_symbol_skeleton` to inspect file structure, and `lt_get_token_slice` to fetch only the target symbol body + immediate callers.
 3. **Verify before promoting:** Call `lt_workspace_verify` to run tests inside an isolated CoW sandbox before promoting changes.
+4. **Multi-project / global MCP:** Pass `repo_root` (absolute path to the active repository) if your MCP client does not advertise workspace roots.
 "#;
 
 fn resolve_lt_command(explicit: Option<&str>) -> String {

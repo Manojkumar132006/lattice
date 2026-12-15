@@ -771,3 +771,130 @@ fn mcp_get_token_slice_uses_ranked_index_by_default_and_records_semantic_diff_me
     assert!(diff_ev.prefix_stable);
     assert!(!diff_ev.cache_hit_eligible);
 }
+
+#[test]
+fn mcp_supports_explicit_repo_root_and_ancestor_discovery_from_non_repo_default_root() {
+    let unrelated = tempdir().unwrap();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let lib_rs = repo.join("src/lib.rs");
+    fs::write(&lib_rs, "pub fn remote_hello() -> i32 { 42 }\n").unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+
+    let server = McpServer::with_root(unrelated.path());
+
+    // 1. Explicit `repo_root` resolves against `repo` even though server default root is `unrelated`.
+    let find_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(301)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": {
+                    "query": "remote_hello",
+                    "repo_root": repo.to_string_lossy()
+                }
+            })),
+        })
+        .unwrap();
+    let find_res = find_resp.result.unwrap();
+    assert!(find_res.get("isError").is_none(), "{find_res:?}");
+    let find_text = find_res["content"][0]["text"].as_str().unwrap();
+    assert!(find_text.contains("remote_hello"), "{find_text}");
+
+    // 2. Absolute `file_path` without `repo_root` walks up to discover `repo/.lt`.
+    let skel_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(302)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_get_symbol_skeleton",
+                "arguments": {
+                    "file_path": lib_rs.to_string_lossy()
+                }
+            })),
+        })
+        .unwrap();
+    let skel_res = skel_resp.result.unwrap();
+    assert!(skel_res.get("isError").is_none(), "{skel_res:?}");
+    let skel_text = skel_res["content"][0]["text"].as_str().unwrap();
+    assert!(skel_text.contains("remote_hello"), "{skel_text}");
+    assert!(repo.join(".lt/metrics.jsonl").exists());
+}
+
+#[test]
+fn mcp_requests_roots_list_and_updates_default_root_from_client_response() {
+    let unrelated = tempdir().unwrap();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn roots_discovered_fn() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    store.snapshot_directory(repo).unwrap();
+
+    let server = McpServer::with_root(unrelated.path());
+
+    // 1. Client advertises `capabilities.roots`.
+    let init_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "capabilities": { "roots": { "listChanged": true } }
+        }
+    }))
+    .unwrap();
+    let init_out = server.process_incoming_line(&init_line);
+    assert_eq!(init_out.len(), 1);
+
+    // 2. After `notifications/initialized`, server emits `roots/list`.
+    let initialized_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }))
+    .unwrap();
+    let notif_out = server.process_incoming_line(&initialized_line);
+    assert_eq!(notif_out.len(), 1);
+    assert_eq!(notif_out[0]["method"], "roots/list");
+    let req_id = notif_out[0]["id"].clone();
+
+    // 3. Client responds with `file://` URI for `repo`.
+    let uri = format!("file://{}", repo.to_string_lossy().replace(' ', "%20"));
+    let roots_resp_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "roots": [{ "uri": uri, "name": "test-repo" }]
+        }
+    }))
+    .unwrap();
+    let resp_out = server.process_incoming_line(&roots_resp_line);
+    assert!(resp_out.is_empty());
+
+    // 4. Subsequent tool call without `repo_root` uses the discovered root.
+    let find_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "lt_find_symbols",
+                "arguments": { "query": "roots_discovered_fn" }
+            })),
+        })
+        .unwrap();
+    let find_res = find_resp.result.unwrap();
+    assert!(find_res.get("isError").is_none(), "{find_res:?}");
+    let find_text = find_res["content"][0]["text"].as_str().unwrap();
+    assert!(find_text.contains("roots_discovered_fn"), "{find_text}");
+}
