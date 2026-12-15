@@ -1,10 +1,10 @@
 pub mod telemetry;
 
 use lt_ast::{
-    detect_language, extract_ranked_token_slice, extract_token_slice, semantic_diff_file,
-    AstEngine, RankedSliceOptions, SliceGraphEdge,
+    count_o200k_tokens as count_bpe_tokens, detect_language, extract_ranked_token_slice,
+    extract_token_slice, semantic_diff_file, AstEngine, RankedSliceOptions, SliceGraphEdge,
 };
-use lt_core::{DiffKind, Language, ObjectHash, SemVerImpact};
+use lt_core::{DiffKind, Language, ObjectHash};
 use lt_sandbox::{verify_workspace, LocalCowBackend};
 use lt_store::{hash_bytes, IndexedSymbol, SymbolIndex, WorkspaceStore};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use telemetry::{count_bpe_tokens, record_metric, MetricEvent};
+use telemetry::{record_metric, MetricEvent};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -382,22 +382,9 @@ impl McpServer {
             .clamp(100, 8000) as usize;
 
         let store = self.ensure_symbol_index()?;
-        let index = SymbolIndex::load(store.lt_root());
-
-        // Combine exact name matches first, then BM25 lexical hits (deduped by symbol ID).
-        let mut seen = BTreeSet::new();
-        let mut matches: Vec<IndexedSymbol> = Vec::new();
-
-        for entry in index.find_symbols_by_name(query) {
-            if seen.insert(entry.symbol.id.clone()) {
-                matches.push(entry);
-            }
-        }
-        for hit in index.search_symbols(query, 100) {
-            if seen.insert(hit.entry.symbol.id.clone()) {
-                matches.push(hit.entry);
-            }
-        }
+        let matches = store
+            .search_symbols_combined(query, 100)
+            .map_err(|e| format!("Symbol search failed: {e}"))?;
 
         let total = matches.len();
         if total == 0 || offset >= total {
@@ -430,8 +417,12 @@ impl McpServer {
         let mut truncated_by_budget = false;
 
         for (idx, entry) in window.iter().enumerate() {
-            let callers = index.find_callers(&entry.symbol.name);
-            let callees = index.find_callees(&entry.symbol.id);
+            let callers = store
+                .find_callers(&entry.symbol.name)
+                .unwrap_or_default();
+            let callees = store
+                .find_callees(&entry.symbol.id)
+                .unwrap_or_default();
 
             let caller_labels: Vec<String> = callers
                 .iter()
@@ -502,7 +493,7 @@ impl McpServer {
         let raw_tokens: usize = matched_files
             .iter()
             .filter_map(|rel| fs::read_to_string(self.resolve_path(rel)).ok())
-            .map(|src| count_bpe_tokens(&src))
+            .map(|src| count_bpe_tokens(src.as_str()))
             .sum();
         let served_tokens = count_bpe_tokens(&output);
         self.record_tool_metric(
@@ -726,8 +717,9 @@ impl McpServer {
             .unwrap_or(2000);
 
         let store = self.ensure_symbol_index()?;
-        let index = SymbolIndex::load(store.lt_root());
-        let all_symbols = index.all_symbols();
+        let all_symbols = store
+            .all_symbols()
+            .map_err(|e| format!("Failed to read cached symbols: {e}"))?;
         let file_in_index = all_symbols.iter().any(|s| s.file_path == file_path);
 
         let slice = if file_in_index {
@@ -746,8 +738,9 @@ impl McpServer {
                     }
                 }
             }
-            let all_edges: Vec<SliceGraphEdge> = index
+            let all_edges: Vec<SliceGraphEdge> = store
                 .all_edges()
+                .map_err(|e| format!("Failed to read cached call edges: {e}"))?
                 .into_iter()
                 .map(|e| SliceGraphEdge {
                     caller_id: e.caller_id,
@@ -820,64 +813,39 @@ impl McpServer {
         if let Some(ws_id) = args.get("workspace_id").and_then(|v| v.as_str()) {
             let store = WorkspaceStore::open(self.repo_root.join(".lt"))
                 .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
-            let ws = store
-                .get_workspace(ws_id)
-                .map_err(|e| format!("Workspace error: {e}"))?;
-            let base_files = store
-                .flatten_tree_files(&ws.base_tree)
-                .map_err(|e| format!("Tree error: {e}"))?;
-            let head_files = store
-                .flatten_tree_files(&ws.head_tree)
-                .map_err(|e| format!("Tree error: {e}"))?;
-
-            let mut all_paths = BTreeSet::new();
-            all_paths.extend(base_files.keys().cloned());
-            all_paths.extend(head_files.keys().cloned());
+            let report = store
+                .diff_workspace_with_engine(ws_id, &engine)
+                .map_err(|e| format!("Semantic diff error: {e}"))?;
 
             let mut lines = Vec::new();
-            let mut overall = SemVerImpact::None;
-            let mut raw_tokens = 0usize;
-            for path in all_paths {
-                let Some(lang) = detect_language(&path) else {
-                    continue;
-                };
-                if base_files.get(&path) == head_files.get(&path) {
-                    continue;
-                }
-                let old_src = match base_files.get(&path) {
-                    Some(h) => String::from_utf8_lossy(
-                        &store.cas().get(h).map_err(|e| e.to_string())?,
-                    )
-                    .to_string(),
-                    None => String::new(),
-                };
-                let new_src = match head_files.get(&path) {
-                    Some(h) => String::from_utf8_lossy(
-                        &store.cas().get(h).map_err(|e| e.to_string())?,
-                    )
-                    .to_string(),
-                    None => String::new(),
-                };
-                raw_tokens += count_bpe_tokens(if new_src.is_empty() { &old_src } else { &new_src });
-                let corpus = [(path.as_str(), new_src.as_str())];
-                let report = semantic_diff_file(&engine, &path, &old_src, &new_src, lang, &corpus)
-                    .map_err(|e| e.to_string())?;
-                overall = overall.max(report.overall_semver);
-                for c in report.changes {
-                    lines.push(format!("{:?} {}::{} ({:?})", c.change, c.file_path, c.name, c.semver_impact));
+            for c in &report.changes {
+                if c.impacted_callers.is_empty() {
+                    lines.push(format!(
+                        "{:?} {}::{} ({:?})",
+                        c.change, c.file_path, c.name, c.semver_impact
+                    ));
+                } else {
+                    lines.push(format!(
+                        "{:?} {}::{} ({:?}) [callers: {}]",
+                        c.change,
+                        c.file_path,
+                        c.name,
+                        c.semver_impact,
+                        c.impacted_callers.join(", ")
+                    ));
                 }
             }
             let output = if lines.is_empty() {
                 format!("No AST logic mutations in workspace '{ws_id}'")
             } else {
-                lines.push(format!("Overall SemVer Impact: {:?}", overall));
+                lines.push(format!("Overall SemVer Impact: {:?}", report.overall_semver));
                 lines.join("\n")
             };
             let served_tokens = count_bpe_tokens(&output);
             self.record_tool_metric(
                 "lt_semantic_diff",
                 ws_id.to_string(),
-                raw_tokens,
+                served_tokens,
                 served_tokens,
                 start.elapsed().as_millis() as u64,
                 false,

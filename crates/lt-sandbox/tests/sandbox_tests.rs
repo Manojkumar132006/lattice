@@ -291,3 +291,81 @@ fn dir_cow_overlay_preserves_fallback_warning_and_strict_mode() {
     fallback_backend.teardown(handle).unwrap();
     assert_eq!(fs::read_dir(&sandbox_root).unwrap().count(), 0);
 }
+
+#[test]
+fn oci_sandbox_uses_injected_command_runner_without_docker_daemon() {
+    use lt_sandbox::{CommandOutput, CommandRunner, OciSandboxBackend, SandboxError};
+    use std::sync::{Arc, Mutex};
+
+    struct FakeRunner {
+        docker_available: bool,
+        exit_code: i32,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _current_dir: Option<&std::path::Path>,
+        ) -> Result<CommandOutput, SandboxError> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            if args == ["--version"] && !self.docker_available {
+                return Ok(CommandOutput {
+                    exit_code: 127,
+                    stdout: String::new(),
+                    stderr: "docker not found".to_string(),
+                });
+            }
+            Ok(CommandOutput {
+                exit_code: self.exit_code,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let lt_dir = root.join(".lt");
+    fs::create_dir_all(&lt_dir).unwrap();
+    fs::write(root.join("app.txt"), "hi\n").unwrap();
+
+    let store = WorkspaceStore::open(&lt_dir).unwrap();
+    let ws = store.create_workspace(root, "oci-ws", None).unwrap();
+    let sandbox_root = lt_dir.join("sandboxes");
+
+    // 1. Unavailable Docker daemon returns BackendUnavailable cleanly
+    let unavailable = Arc::new(FakeRunner {
+        docker_available: false,
+        exit_code: 0,
+        calls: Mutex::new(Vec::new()),
+    });
+    let oci_off = OciSandboxBackend::with_runner("rust:1.85", unavailable);
+    let handle1 = oci_off.materialize(&store, &ws, root, &sandbox_root).unwrap();
+    let err = oci_off.exec(&handle1, "cargo test").unwrap_err();
+    assert!(matches!(err, SandboxError::BackendUnavailable("oci-container")));
+    oci_off.teardown(handle1).unwrap();
+
+    // 2. Available Docker runner forwards expected `docker run` arguments and exit code
+    let runner = Arc::new(FakeRunner {
+        docker_available: true,
+        exit_code: 0,
+        calls: Mutex::new(Vec::new()),
+    });
+    let oci_on = OciSandboxBackend::with_runner("rust:1.85", runner.clone());
+    let handle2 = oci_on.materialize(&store, &ws, root, &sandbox_root).unwrap();
+    let res = oci_on.exec(&handle2, "cargo test").unwrap();
+    assert!(res.passed);
+    oci_on.teardown(handle2).unwrap();
+
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0, "docker");
+    assert!(calls[1].1.contains(&"rust:1.85".to_string()));
+    assert!(calls[1].1.contains(&"cargo test".to_string()));
+}

@@ -1,7 +1,10 @@
 use crate::cas::StoreError;
 use crate::workspace::WorkspaceStore;
-use lt_ast::{detect_language, semantic_merge_file, AstEngine};
-use lt_core::{AgentWorkspace, ObjectHash, Operation, OperationKind, SemanticConflict, TokenNode};
+use lt_ast::{detect_language, semantic_diff_file, semantic_merge_file, AstEngine};
+use lt_core::{
+    AgentWorkspace, ObjectHash, Operation, OperationKind, SemVerImpact, SemanticConflict,
+    SemanticDiffReport, TokenNode,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl WorkspaceStore {
@@ -304,6 +307,72 @@ impl WorkspaceStore {
 
         let new_head_tree = self.build_tree_from_flat_files(&merged_files)?;
         Ok((new_head_tree, all_conflicts))
+    }
+
+    /// Computes a workspace-level `SemanticDiffReport` between `base_tree` and `head_tree`,
+    /// building the full `head_files` corpus for cross-file **Blast Radius** analysis.
+    pub fn diff_workspace(&self, workspace_id: &str) -> Result<SemanticDiffReport, StoreError> {
+        let engine = AstEngine::new();
+        self.diff_workspace_with_engine(workspace_id, &engine)
+    }
+
+    /// Computes a workspace-level `SemanticDiffReport` reusing a caller-provided `AstEngine`.
+    pub fn diff_workspace_with_engine(
+        &self,
+        workspace_id: &str,
+        engine: &AstEngine,
+    ) -> Result<SemanticDiffReport, StoreError> {
+        let ws = self.get_workspace(workspace_id)?;
+        let base_files = self.flatten_tree_files(&ws.base_tree)?;
+        let head_files = self.flatten_tree_files(&ws.head_tree)?;
+
+        let mut all_paths = BTreeSet::new();
+        all_paths.extend(base_files.keys().cloned());
+        all_paths.extend(head_files.keys().cloned());
+
+        let mut corpus_owned: Vec<(String, String)> = Vec::new();
+        for (path, hash) in &head_files {
+            if detect_language(path).is_some() {
+                if let Ok(bytes) = self.cas.get(hash) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        corpus_owned.push((path.clone(), text));
+                    }
+                }
+            }
+        }
+        let corpus: Vec<(&str, &str)> = corpus_owned
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+
+        let mut all_changes = Vec::new();
+        let mut overall_semver = SemVerImpact::None;
+        for path in all_paths {
+            let Some(lang) = detect_language(&path) else {
+                continue;
+            };
+            let b_hash = base_files.get(&path);
+            let h_hash = head_files.get(&path);
+            if b_hash == h_hash {
+                continue;
+            }
+            let old_src = match b_hash {
+                Some(h) => String::from_utf8_lossy(&self.cas.get(h)?).to_string(),
+                None => String::new(),
+            };
+            let new_src = match h_hash {
+                Some(h) => String::from_utf8_lossy(&self.cas.get(h)?).to_string(),
+                None => String::new(),
+            };
+            let report = semantic_diff_file(engine, &path, &old_src, &new_src, lang, &corpus)?;
+            overall_semver = overall_semver.max(report.overall_semver);
+            all_changes.extend(report.changes);
+        }
+
+        Ok(SemanticDiffReport {
+            changes: all_changes,
+            overall_semver,
+        })
     }
 
     /// Appends an `OperationRestored` operation reverting `workspace_id` back

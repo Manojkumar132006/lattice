@@ -2,16 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::OnceLock;
-use tiktoken_rs::{o200k_base, CoreBPE};
-
-static BPE: OnceLock<CoreBPE> = OnceLock::new();
-
-/// Counts exact LLM tokens using OpenAI's `o200k_base` BPE tokenizer.
-pub fn count_bpe_tokens(text: &str) -> usize {
-    let bpe = BPE.get_or_init(|| o200k_base().expect("load o200k_base BPE"));
-    bpe.encode_ordinary(text).len()
-}
 
 /// A single telemetry record appended to `.lt/metrics.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

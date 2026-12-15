@@ -485,7 +485,7 @@ fn mcp_tools_list_has_contrastive_steering_descriptions_and_compact_static_schem
     assert_eq!(resp1, resp2, "tools/list must be static and deterministic");
 
     let schema_json = serde_json::to_string(&resp1).unwrap();
-    let schema_tokens = lt_mcp::telemetry::count_bpe_tokens(&schema_json);
+    let schema_tokens = lt_ast::count_o200k_tokens(&schema_json);
     assert!(
         schema_tokens < 1200,
         "tools/list schema should stay compact (<1200 o200k_base tokens), got {schema_tokens}"

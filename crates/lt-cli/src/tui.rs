@@ -4,11 +4,11 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use lt_ast::{detect_language, semantic_diff_file, AstEngine};
+use lt_ast::{count_o200k_tokens as count_bpe_tokens, detect_language, AstEngine};
 use lt_core::{
     AgentWorkspace, DiffKind, ObjectHash, Operation, OperationKind, SemVerImpact, SymbolDiff,
 };
-use lt_mcp::telemetry::{count_bpe_tokens, MetricEvent};
+use lt_mcp::telemetry::MetricEvent;
 use lt_sandbox::{verify_workspace, LocalCowBackend};
 use lt_store::WorkspaceStore;
 use ratatui::{
@@ -19,7 +19,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Tabs, Wrap},
     Frame, Terminal,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -85,13 +85,16 @@ pub struct McpMetricsSummary {
     pub by_tool: Vec<(String, usize, usize, usize)>,
 }
 
-/// Elm/Bubble-Tea-style application state for `lt ui`.
+/// Elm/Bubble-Tea-style application state for `lt`.
 pub struct App {
     pub root: PathBuf,
     pub lt_initialized: bool,
     pub tab: Tab,
     pub should_quit: bool,
     pub status_msg: String,
+
+    store: Option<WorkspaceStore>,
+    engine: AstEngine,
 
     // Workspaces tab
     pub workspaces: Vec<AgentWorkspace>,
@@ -124,6 +127,8 @@ impl App {
             tab: Tab::Workspaces,
             should_quit: false,
             status_msg: "Ready".to_string(),
+            store: None,
+            engine: AstEngine::new(),
             workspaces: Vec::new(),
             ws_idx: 0,
             ws_history: Vec::new(),
@@ -145,6 +150,7 @@ impl App {
     pub fn refresh_all(&mut self) {
         self.lt_initialized = self.root.join(".lt").exists();
         if !self.lt_initialized {
+            self.store = None;
             self.workspaces.clear();
             self.ws_history.clear();
             self.files.clear();
@@ -154,6 +160,7 @@ impl App {
             self.status_msg = "Not initialized — run `lt init` here or press q to quit".to_string();
             return;
         }
+        self.store = WorkspaceStore::open(self.root.join(".lt")).ok();
         self.files = collect_source_files(&self.root);
         if self.file_idx >= self.files.len() {
             self.file_idx = 0;
@@ -168,25 +175,28 @@ impl App {
     }
 
     fn load_workspaces(&mut self) {
-        let lt_dir = self.root.join(".lt");
-        if !lt_dir.exists() {
+        let Some(store) = self.store.as_ref() else {
             self.workspaces.clear();
             self.ws_history.clear();
             return;
-        }
-        if let Ok(store) = WorkspaceStore::open(&lt_dir) {
-            if let Ok(list) = store.list_workspaces() {
-                self.workspaces = list;
-                if self.ws_idx >= self.workspaces.len() {
-                    self.ws_idx = 0;
-                }
-                self.load_selected_history(&store);
+        };
+        if let Ok(list) = store.list_workspaces() {
+            self.workspaces = list;
+            if self.ws_idx >= self.workspaces.len() {
+                self.ws_idx = 0;
+            }
+            if let Some(ws) = self.workspaces.get(self.ws_idx) {
+                self.ws_history = store
+                    .workspace_history(&ws.workspace_id)
+                    .unwrap_or_default();
+            } else {
+                self.ws_history.clear();
             }
         }
     }
 
-    fn load_selected_history(&mut self, store: &WorkspaceStore) {
-        if let Some(ws) = self.workspaces.get(self.ws_idx) {
+    fn load_selected_history(&mut self) {
+        if let (Some(store), Some(ws)) = (self.store.as_ref(), self.workspaces.get(self.ws_idx)) {
             self.ws_history = store
                 .workspace_history(&ws.workspace_id)
                 .unwrap_or_default();
@@ -215,8 +225,9 @@ impl App {
             return;
         };
         let raw_tokens = count_bpe_tokens(&src);
-        let engine = AstEngine::new();
-        if let Ok(skel) = engine.extract_skeleton_with_options(&rel, &src, lang, self.exported_only)
+        if let Ok(skel) =
+            self.engine
+                .extract_skeleton_with_options(&rel, &src, lang, self.exported_only)
         {
             let skeleton_tokens = count_bpe_tokens(&skel.skeleton_code);
             self.skeleton_preview = Some(SkeletonPreview {
@@ -236,72 +247,13 @@ impl App {
         self.diff_semver = SemVerImpact::None;
         self.diff_scroll = 0;
 
-        let lt_dir = self.root.join(".lt");
-        if !lt_dir.exists() {
-            return;
-        }
-        let Some(ws) = self.workspaces.get(self.ws_idx) else {
+        let (Some(store), Some(ws)) = (self.store.as_ref(), self.workspaces.get(self.ws_idx))
+        else {
             return;
         };
-        let Ok(store) = WorkspaceStore::open(&lt_dir) else {
-            return;
-        };
-        let Ok(base_files) = store.flatten_tree_files(&ws.base_tree) else {
-            return;
-        };
-        let Ok(head_files) = store.flatten_tree_files(&ws.head_tree) else {
-            return;
-        };
-
-        let mut all_paths = BTreeSet::new();
-        all_paths.extend(base_files.keys().cloned());
-        all_paths.extend(head_files.keys().cloned());
-
-        let mut head_sources = Vec::new();
-        for (p, h) in &head_files {
-            if detect_language(p).is_some() {
-                if let Ok(bytes) = store.cas().get(h) {
-                    head_sources.push((p.clone(), String::from_utf8_lossy(&bytes).to_string()));
-                }
-            }
-        }
-        let corpus: Vec<(&str, &str)> = head_sources
-            .iter()
-            .map(|(p, s)| (p.as_str(), s.as_str()))
-            .collect();
-
-        let engine = AstEngine::new();
-        for path in all_paths {
-            let Some(lang) = detect_language(&path) else {
-                continue;
-            };
-            let b_hash = base_files.get(&path);
-            let h_hash = head_files.get(&path);
-            if b_hash == h_hash {
-                continue;
-            }
-            let old_src = match b_hash {
-                Some(h) => store
-                    .cas()
-                    .get(h)
-                    .map(|b| String::from_utf8_lossy(&b).to_string())
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            let new_src = match h_hash {
-                Some(h) => store
-                    .cas()
-                    .get(h)
-                    .map(|b| String::from_utf8_lossy(&b).to_string())
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            if let Ok(report) =
-                semantic_diff_file(&engine, &path, &old_src, &new_src, lang, &corpus)
-            {
-                self.diff_semver = self.diff_semver.max(report.overall_semver);
-                self.diff_changes.extend(report.changes);
-            }
+        if let Ok(report) = store.diff_workspace_with_engine(&ws.workspace_id, &self.engine) {
+            self.diff_semver = report.overall_semver;
+            self.diff_changes = report.changes;
         }
     }
 
@@ -398,9 +350,7 @@ impl App {
             Tab::Workspaces => {
                 if !self.workspaces.is_empty() && self.ws_idx + 1 < self.workspaces.len() {
                     self.ws_idx += 1;
-                    if let Ok(store) = WorkspaceStore::open(self.root.join(".lt")) {
-                        self.load_selected_history(&store);
-                    }
+                    self.load_selected_history();
                     self.load_selected_diff();
                 }
             }
@@ -420,9 +370,7 @@ impl App {
             Tab::Workspaces => {
                 if self.ws_idx > 0 {
                     self.ws_idx -= 1;
-                    if let Ok(store) = WorkspaceStore::open(self.root.join(".lt")) {
-                        self.load_selected_history(&store);
-                    }
+                    self.load_selected_history();
                     self.load_selected_diff();
                 }
             }
@@ -458,10 +406,11 @@ impl App {
             self.status_msg = "No workspace selected".to_string();
             return;
         };
-        let lt_dir = self.root.join(".lt");
-        match WorkspaceStore::open(&lt_dir)
-            .and_then(|s| s.record_snapshot(&self.root, &ws.workspace_id, "tui-snapshot"))
-        {
+        let Some(store) = self.store.as_ref() else {
+            self.status_msg = "Failed to open .lt store".to_string();
+            return;
+        };
+        match store.record_snapshot(&self.root, &ws.workspace_id, "tui-snapshot") {
             Ok(updated) => {
                 self.status_msg = format!(
                     "Snapshot '{}' -> tree {}",
@@ -480,13 +429,12 @@ impl App {
             self.status_msg = "No workspace selected".to_string();
             return;
         };
-        let lt_dir = self.root.join(".lt");
-        let Ok(store) = WorkspaceStore::open(&lt_dir) else {
+        let Some(store) = self.store.as_ref() else {
             self.status_msg = "Failed to open .lt store".to_string();
             return;
         };
         let backend = LocalCowBackend::new();
-        match verify_workspace(&store, &backend, &self.root, &ws.workspace_id, "cargo test --workspace") {
+        match verify_workspace(store, &backend, &self.root, &ws.workspace_id, "cargo test --workspace") {
             Ok((gate, _)) => {
                 self.status_msg = format!(
                     "PromotionGate {} for '{}' ({} ms)",
@@ -505,8 +453,11 @@ impl App {
             self.status_msg = "No workspace selected".to_string();
             return;
         };
-        let lt_dir = self.root.join(".lt");
-        match WorkspaceStore::open(&lt_dir).and_then(|s| s.undo_workspace(&ws.workspace_id)) {
+        let Some(store) = self.store.as_ref() else {
+            self.status_msg = "Failed to open .lt store".to_string();
+            return;
+        };
+        match store.undo_workspace(&ws.workspace_id) {
             Ok(updated) => {
                 self.status_msg = format!(
                     "Undid '{}' -> tree {}",

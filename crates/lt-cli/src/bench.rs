@@ -1,5 +1,5 @@
-use lt_ast::{detect_language, AstEngine};
-use lt_mcp::telemetry::{count_bpe_tokens, MetricEvent};
+use lt_ast::{count_o200k_tokens as count_bpe_tokens, detect_language, AstEngine};
+use lt_mcp::telemetry::MetricEvent;
 use lt_mcp::{JsonRpcRequest, McpServer};
 use lt_sandbox::{verify_workspace, LocalCowBackend, SandboxBackend};
 use lt_store::WorkspaceStore;
