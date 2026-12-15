@@ -68,6 +68,30 @@ Verify the `lt` binary is on your `PATH`:
 lt --version
 ```
 
+### Upgrading
+
+- **macOS / Linux (Homebrew):**
+
+  ```bash
+  brew update
+  brew upgrade lattice
+  ```
+
+- **Windows (PowerShell):**
+
+  Re-run the installer to overwrite `%LOCALAPPDATA%\lattice\bin\lt.exe` with the latest GitHub release (your `PATH` entry is preserved):
+
+  ```powershell
+  irm https://raw.githubusercontent.com/Manojkumar132006/lattice/main/install.ps1 | iex
+  ```
+
+- **From Source (Cargo):**
+
+  ```bash
+  git pull
+  cargo install --path crates/lt-cli --force
+  ```
+
 ---
 
 ## How to Use
