@@ -10,6 +10,7 @@ lt-store.workspace = true
 lt-ast.workspace = true
 lt-sandbox.workspace = true
 tokio.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -12,6 +12,7 @@ pub(crate) fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_i128(w: &mut impl Write, v: i128) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }

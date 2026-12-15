@@ -171,19 +171,55 @@ impl GitBridge {
         Ok(out)
     }
 
-    /// Optional `git` CLI fallback for pushing `refs/lattice/*` to a remote
-    /// (preserves SSH/HTTPS credential helpers, hooks, LFS, and commit signing).
-    pub fn push_lattice_refs(root: &Path, remote: &str) -> Result<String, GitError> {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args(["push", remote, "refs/lattice/*:refs/lattice/*"])
-            .output()?;
+    fn run_git_cli(root: &Path, args: &[&str], extra_env: Option<(&str, &str)>) -> Result<String, GitError> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root).args(args);
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output()?;
         if !output.status.success() {
             return Err(GitError::CliFallback(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Optional `git` CLI fallback for pushing `refs/lattice/*` to a remote
+    /// (preserves SSH/HTTPS credential helpers, hooks, LFS, and commit signing).
+    pub fn push_lattice_refs(root: &Path, remote: &str) -> Result<String, GitError> {
+        Self::run_git_cli(
+            root,
+            &["push", "--no-verify", remote, "+refs/lattice/*:refs/lattice/*"],
+            Some(("LATTICE_PUSHING_CONTEXT", "1")),
+        )
+    }
+
+    /// Commits staged (or all tracked with `all = true`) changes using `git` CLI.
+    pub fn commit(root: &Path, message: &str, all: bool) -> Result<String, GitError> {
+        let mut args = vec!["commit"];
+        if all {
+            args.push("-a");
+        }
+        args.extend(["-m", message]);
+        Self::run_git_cli(root, &args, None)
+    }
+
+    /// Pushes commits to a remote using `git` CLI.
+    pub fn push(
+        root: &Path,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<String, GitError> {
+        let mut args = vec!["push"];
+        if let Some(r) = remote {
+            args.push(r);
+            if let Some(b) = branch {
+                args.push(b);
+            }
+        }
+        Self::run_git_cli(root, &args, None)
     }
 
     /// Builds a structured `SemanticPullRequest` brief from a `SemanticDiffReport`.

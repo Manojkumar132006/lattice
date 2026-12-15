@@ -129,6 +129,32 @@ enum Commands {
         #[arg(long, default_value = "cargo test --workspace")]
         cmd: String,
     },
+    /// Incrementally sync .lt/context.db (and optionally pack refs/lattice/context)
+    Sync {
+        /// Pack exported symbol and dependency summary into refs/lattice/context
+        #[arg(long)]
+        pack_ref: bool,
+    },
+    /// Search symbols in .lt/context.db by exact name or BM25 lexical query
+    Find {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Commit changes via git and incrementally update .lt/context.db
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Push commits and refs/lattice/context to the remote (gitpunk / git)
+    Push {
+        remote: Option<String>,
+        branch: Option<String>,
+    },
+    /// Launch the interactive Lattice TUI
+    Tui,
 }
 
 #[derive(Subcommand)]
@@ -201,12 +227,96 @@ fn print_symbol_diff(c: &lt_core::SymbolDiff) {
     }
 }
 
+fn print_bare_status_and_help(root: &Path) -> anyhow::Result<()> {
+    let branch = GitBridge::current_branch(root).unwrap_or_else(|| "none".to_string());
+    println!("Lattice (`lt`) — AI-native, Git-compatible Super VCS");
+    println!("  root:   {}", root.display());
+    println!("  branch: {}", branch);
+
+    let lt_dir = root.join(".lt");
+    if lt_dir.exists() {
+        let store = WorkspaceStore::open(&lt_dir)?;
+        let stats = store.index_stats()?;
+        println!(
+            "  index:  {} files, {} symbols, {} edges (.lt/context.db)",
+            stats.files_count, stats.symbols_count, stats.edges_count
+        );
+    } else {
+        println!("  index:  not initialized (run `lt init`)");
+    }
+
+    println!();
+    println!("Core commands:");
+    println!("  lt init                Initialize .lt/ and pre-push context hook");
+    println!("  lt sync [--pack-ref]   Incrementally sync .lt/context.db");
+    println!("  lt find <query>        Search symbols by name or BM25");
+    println!("  lt skeleton <file>     Extract token-efficient AST skeleton");
+    println!("  lt commit -m <msg>     Commit via git and refresh .lt/context.db");
+    println!("  lt push [remote]       Push code and refs/lattice/context");
+    println!("  lt install --agent X   Configure zero-touch MCP for an AI client");
+    println!("  lt tui                 Launch interactive TUI");
+    println!("  lt --help              Show all commands");
+    Ok(())
+}
+
+fn pack_context_ref(root: &Path, store: &WorkspaceStore) -> anyhow::Result<Option<String>> {
+    if !GitBridge::is_git_repo(root) {
+        return Ok(None);
+    }
+    let summary = store.export_context_summary_json()?;
+    let oid = GitBridge::write_blob(root, &summary)?;
+    let full_ref = GitBridge::write_lattice_ref(
+        root,
+        "context",
+        &oid,
+        "lattice: update context summary",
+    )?;
+    Ok(Some(format!("{full_ref} -> {}", &oid[..12.min(oid.len())])))
+}
+
+fn install_pre_push_hook(repo_root: &Path) -> anyhow::Result<()> {
+    let hooks_dir = repo_root.join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks_dir)?;
+    let hook_path = hooks_dir.join("pre-push");
+    let lt_bin = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "lt".to_string());
+
+    let marker = "# lattice-pre-push-context";
+    if let Ok(existing) = std::fs::read_to_string(&hook_path) {
+        if existing.contains(marker) {
+            return Ok(());
+        }
+    }
+
+    let existing_body = std::fs::read_to_string(&hook_path).ok();
+    let snippet = format!(
+        "\n{marker}\nif [ -z \"${{LATTICE_PUSHING_CONTEXT:-}}\" ]; then\n  \"{lt_bin}\" sync --pack-ref >/dev/null 2>&1 || lt sync --pack-ref >/dev/null 2>&1 || true\n  LATTICE_PUSHING_CONTEXT=1 git push --no-verify \"$1\" +refs/lattice/context:refs/lattice/context >/dev/null 2>&1 || true\nfi\n"
+    );
+
+    let next_content = match existing_body {
+        Some(prev) if !prev.trim().is_empty() => format!("{}\n{snippet}", prev.trim_end()),
+        _ => format!("#!/bin/sh\nset -e{snippet}"),
+    };
+    std::fs::write(&hook_path, next_content)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hook_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms)?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let Some(command) = cli.command else {
         let root = std::fs::canonicalize(".")?;
-        return tui::run_tui(&root);
+        return print_bare_status_and_help(&root);
     };
 
     match command {
@@ -222,6 +332,7 @@ async fn main() -> anyhow::Result<()> {
                         let _ = std::fs::write(&exclude, format!("{existing}\n.lt/\n"));
                     }
                 }
+                install_pre_push_hook(&path)?;
             }
             let mode = if is_git {
                 "Co-located with existing Git repository"
@@ -231,8 +342,11 @@ async fn main() -> anyhow::Result<()> {
 
             println!("Initialized Lattice (.lt) repository in {}", path.display());
             println!("  Mode: {}", mode);
-            println!("  Storage: Content-addressed object store (.lt/objects) + workspaces");
-            println!("  Next: Run `lt ws create <agent-id>` or `lt skeleton <file>`");
+            println!("  Storage: .lt/context.db (SQLite WAL) + .lt/objects + workspaces");
+            if is_git {
+                println!("  Hook: Installed .git/hooks/pre-push for refs/lattice/context sync");
+            }
+            println!("  Next: Run `lt sync` or `lt install --agent <target>`");
         }
         Commands::Ws { action } => {
             let root = Path::new(".");
@@ -622,6 +736,87 @@ async fn main() -> anyhow::Result<()> {
                     short_hash(&gate.attestation_hash)
                 );
             }
+        }
+        Commands::Sync { pack_ref } => {
+            let root = std::fs::canonicalize(".")?;
+            let store = WorkspaceStore::open(root.join(".lt"))?;
+            let tree = store.snapshot_directory(&root)?;
+            let stats = store.index_stats()?;
+            println!(
+                "Synced .lt/context.db (tree {}, reindexed {}, skipped {}, removed {}, total {} files / {} symbols)",
+                short_hash(&tree),
+                stats.last_update.reindexed_files,
+                stats.last_update.skipped_files,
+                stats.last_update.removed_files,
+                stats.files_count,
+                stats.symbols_count
+            );
+            if pack_ref {
+                if let Some(packed) = pack_context_ref(&root, &store)? {
+                    println!("Packed context ref: {packed}");
+                }
+            }
+        }
+        Commands::Find { query, limit } => {
+            let root = std::fs::canonicalize(".")?;
+            let store = open_workspace_store(&root)?;
+            if store.index_stats()?.files_count == 0 {
+                store.snapshot_directory(&root)?;
+            }
+            let hits = store.search_symbols_combined(&query, limit.clamp(1, 50))?;
+            if hits.is_empty() {
+                println!("No symbols matching '{query}'.");
+            } else {
+                for entry in hits.into_iter().take(limit.clamp(1, 50)) {
+                    println!(
+                        "{}:{}-{}  {:?}  {}  {}",
+                        entry.symbol.file_path,
+                        entry.start_line,
+                        entry.end_line,
+                        entry.symbol.kind,
+                        entry.symbol.name,
+                        entry.symbol.signature
+                    );
+                }
+            }
+        }
+        Commands::Commit { message, all } => {
+            let root = std::fs::canonicalize(".")?;
+            let out = GitBridge::commit(&root, &message, all)?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            if root.join(".lt").exists() {
+                let store = WorkspaceStore::open(root.join(".lt"))?;
+                store.snapshot_directory(&root)?;
+                let stats = store.index_stats()?;
+                println!(
+                    "Updated .lt/context.db ({} files, {} symbols)",
+                    stats.files_count, stats.symbols_count
+                );
+            }
+        }
+        Commands::Push { remote, branch } => {
+            let root = std::fs::canonicalize(".")?;
+            let remote_name = remote.as_deref().unwrap_or("origin");
+            if root.join(".lt").exists() {
+                let store = WorkspaceStore::open(root.join(".lt"))?;
+                store.snapshot_directory(&root)?;
+                if let Some(packed) = pack_context_ref(&root, &store)? {
+                    println!("Packed context ref: {packed}");
+                }
+            }
+            let out = GitBridge::push(&root, remote.as_deref(), branch.as_deref())?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            if GitBridge::read_lattice_ref(&root, "context")?.is_some() {
+                GitBridge::push_lattice_refs(&root, remote_name)?;
+            }
+        }
+        Commands::Tui => {
+            let root = std::fs::canonicalize(".")?;
+            return tui::run_tui(&root);
         }
     }
 

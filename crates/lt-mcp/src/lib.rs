@@ -6,7 +6,8 @@ use lt_ast::{
 };
 use lt_core::{DiffKind, Language, ObjectHash};
 use lt_sandbox::{verify_workspace, LocalCowBackend};
-use lt_store::{hash_bytes, IndexedSymbol, SymbolIndex, WorkspaceStore};
+use lt_store::{hash_bytes, IndexedSymbol, WorkspaceStore};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +15,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use telemetry::{record_metric, MetricEvent};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +45,7 @@ pub struct McpServer {
     /// repeat calls emit compact reversible stubs (KV prefix-cache preservation).
     served_cache: Mutex<BTreeMap<String, ObjectHash>>,
     initial_schema_hash: String,
+    watched_roots: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl Default for McpServer {
@@ -58,6 +61,7 @@ impl McpServer {
             supports_roots: AtomicBool::new(false),
             served_cache: Mutex::new(BTreeMap::new()),
             initial_schema_hash: Self::tools_schema_hash(),
+            watched_roots: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -67,6 +71,7 @@ impl McpServer {
             supports_roots: AtomicBool::new(false),
             served_cache: Mutex::new(BTreeMap::new()),
             initial_schema_hash: Self::tools_schema_hash(),
+            watched_roots: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -75,7 +80,73 @@ impl McpServer {
     }
 
     fn set_current_root(&self, root: PathBuf) {
-        *self.repo_root.lock().unwrap() = root;
+        *self.repo_root.lock().unwrap() = root.clone();
+        self.ensure_background_sync(&root);
+    }
+
+    fn ensure_background_sync(&self, root: &Path) {
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !canonical.exists() || canonical == Path::new(".") {
+            return;
+        }
+        let Ok(mut watched) = self.watched_roots.lock() else {
+            return;
+        };
+        if !watched.insert(canonical.clone()) {
+            return;
+        }
+        drop(watched);
+
+        std::thread::spawn(move || {
+            let Ok(store) = WorkspaceStore::open(canonical.join(".lt")) else {
+                return;
+            };
+            let _ = store.snapshot_directory(&canonical);
+
+            let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+            let Ok(mut watcher) = RecommendedWatcher::new(
+                move |res| {
+                    let _ = tx.send(res);
+                },
+                notify::Config::default(),
+            ) else {
+                return;
+            };
+            if watcher.watch(&canonical, RecursiveMode::Recursive).is_err() {
+                return;
+            }
+
+            while let Ok(first) = rx.recv() {
+                let mut relevant = Self::is_relevant_watch_event(&first);
+                // Debounce bursts of file edits (~100ms).
+                let deadline = Instant::now() + Duration::from_millis(100);
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(remaining) {
+                        Ok(ev) => {
+                            if Self::is_relevant_watch_event(&ev) {
+                                relevant = true;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if relevant {
+                    let _ = store.snapshot_directory(&canonical);
+                }
+            }
+        });
+    }
+
+    fn is_relevant_watch_event(res: &notify::Result<Event>) -> bool {
+        let Ok(ev) = res else {
+            return false;
+        };
+        ev.paths.iter().any(|p| {
+            !p.components().any(|c| {
+                let s = c.as_os_str();
+                s == ".git" || s == ".lt" || s == "target" || s == "node_modules"
+            })
+        })
     }
 
     fn uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -500,9 +571,13 @@ impl McpServer {
     }
 
     fn ensure_symbol_index(&self, repo_root: &Path) -> Result<WorkspaceStore, String> {
+        self.ensure_background_sync(repo_root);
         let store = WorkspaceStore::open(repo_root.join(".lt"))
             .map_err(|e| format!("Failed to open Lattice store: {e}"))?;
-        if !SymbolIndex::exists_on_disk(store.lt_root()) {
+        let stats = store
+            .index_stats()
+            .map_err(|e| format!("Failed to read context.db stats: {e}"))?;
+        if stats.files_count == 0 {
             store
                 .snapshot_directory(repo_root)
                 .map_err(|e| format!("Failed to build symbol index: {e}"))?;

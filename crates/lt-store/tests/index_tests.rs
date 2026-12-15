@@ -248,7 +248,7 @@ fn call_and_reference_edges_persist_and_update_incrementally() {
 }
 
 #[test]
-fn symbol_index_persists_in_binary_format_and_serves_queries_from_memory() {
+fn context_db_persists_and_serves_concurrent_wal_queries() {
     let temp = TempDir::new().unwrap();
     let repo = temp.path();
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -267,15 +267,12 @@ fn symbol_index_persists_in_binary_format_and_serves_queries_from_memory() {
     let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
     store.snapshot_directory(repo).unwrap();
 
-    let bin_path = repo.join(".lt/symbol_index.bin");
-    assert!(bin_path.exists(), "symbol_index.bin must be created");
+    let db_path = repo.join(".lt/context.db");
+    assert!(db_path.exists(), "context.db must be created");
 
-    // Reopen a fresh handle so cached_index starts empty and loads from disk once.
+    // Reopen a fresh handle so queries read directly from .lt/context.db.
     let reopened = WorkspaceStore::open(repo.join(".lt")).unwrap();
     assert_eq!(reopened.index_stats().unwrap().symbols_count, 2);
-
-    // Delete symbol_index.bin on disk to prove subsequent queries hit in-memory cached_index.
-    fs::remove_file(&bin_path).unwrap();
 
     assert_eq!(reopened.index_stats().unwrap().files_count, 2);
     assert_eq!(reopened.get_file_symbols("src/auth.rs").unwrap().len(), 1);
@@ -293,7 +290,7 @@ fn symbol_index_persists_in_binary_format_and_serves_queries_from_memory() {
         .iter()
         .any(|e| e.callee_name == "verify_sig"));
 
-    // Incremental edit + snapshot must refresh cached_index and rewrite symbol_index.bin.
+    // Incremental edit + snapshot must update context.db and be visible to another handle via WAL.
     fs::write(
         repo.join("src/auth.rs"),
         "pub fn verify_sig(s: &str) -> bool {\n    !s.is_empty()\n}\n\npub fn refresh_token() -> bool {\n    true\n}\n",
@@ -301,10 +298,11 @@ fn symbol_index_persists_in_binary_format_and_serves_queries_from_memory() {
     .unwrap();
     reopened.snapshot_directory(repo).unwrap();
 
-    assert!(bin_path.exists(), "symbol_index.bin must be rewritten after edit");
-    assert_eq!(reopened.index_stats().unwrap().symbols_count, 3);
+    let concurrent_reader = WorkspaceStore::open(repo.join(".lt")).unwrap();
+    assert!(db_path.exists(), "context.db must exist after edit");
+    assert_eq!(concurrent_reader.index_stats().unwrap().symbols_count, 3);
     assert_eq!(
-        reopened.find_symbols_by_name("refresh_token").unwrap().len(),
+        concurrent_reader.find_symbols_by_name("refresh_token").unwrap().len(),
         1
     );
 }

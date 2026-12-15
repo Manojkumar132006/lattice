@@ -53,7 +53,7 @@ fn hierarchical_tree_shares_unchanged_subtrees_and_populates_stat_cache() {
 
     let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
     let root1 = store.snapshot_directory(repo).unwrap();
-    assert!(repo.join(".lt/stat_cache.bin").exists());
+    assert!(repo.join(".lt/context.db").exists());
 
     let tree1: TokenNode = store.cas().get_json(&root1).unwrap();
     let (a1, b1) = match tree1 {
@@ -198,7 +198,7 @@ fn parallel_record_snapshot_calls_retry_cleanly_with_zero_lost_updates() {
 }
 
 #[test]
-fn noop_snapshot_skips_rewriting_stat_cache_bin() {
+fn noop_snapshot_skips_rewriting_context_db() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -207,30 +207,22 @@ fn noop_snapshot_skips_rewriting_stat_cache_bin() {
     let store = WorkspaceStore::open(repo.join(".lt")).unwrap();
     let root1 = store.snapshot_directory(repo).unwrap();
 
-    let cache_path = repo.join(".lt/stat_cache.bin");
-    assert!(cache_path.exists());
-    let mtime_before = fs::metadata(&cache_path).unwrap().modified().unwrap();
+    let db_path = repo.join(".lt/context.db");
+    assert!(db_path.exists());
+    let stats1 = store.index_stats().unwrap();
+    assert_eq!(stats1.last_update.reindexed_files, 1);
 
-    // Sleep briefly so any disk rewrite advances the filesystem mtime.
-    std::thread::sleep(std::time::Duration::from_millis(20));
-
-    // No-op snapshot must not rewrite stat_cache.bin.
+    // No-op snapshot must not re-index or rewrite context.db.
     let root2 = store.snapshot_directory(repo).unwrap();
     assert_eq!(root1, root2);
-    let mtime_after_noop = fs::metadata(&cache_path).unwrap().modified().unwrap();
-    assert_eq!(
-        mtime_before, mtime_after_noop,
-        "stat_cache.bin must not be rewritten when 0 entries changed"
-    );
+    let stats2 = store.index_stats().unwrap();
+    assert_eq!(stats2.last_update.reindexed_files, 0);
+    assert_eq!(stats2.last_update.skipped_files, 1);
 
-    // Modifying a file must update stat_cache.bin.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Modifying a file must update context.db.
     fs::write(repo.join("src/lib.rs"), b"pub fn hello() -> i32 { 2 }\n").unwrap();
     let root3 = store.snapshot_directory(repo).unwrap();
     assert_ne!(root1, root3);
-    let mtime_after_edit = fs::metadata(&cache_path).unwrap().modified().unwrap();
-    assert!(
-        mtime_after_edit > mtime_before,
-        "stat_cache.bin must be rewritten when a file changes"
-    );
+    let stats3 = store.index_stats().unwrap();
+    assert_eq!(stats3.last_update.reindexed_files, 1);
 }
