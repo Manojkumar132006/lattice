@@ -898,3 +898,67 @@ fn mcp_requests_roots_list_and_updates_default_root_from_client_response() {
     let find_text = find_res["content"][0]["text"].as_str().unwrap();
     assert!(find_text.contains("roots_discovered_fn"), "{find_text}");
 }
+
+#[test]
+fn initialize_responds_under_50ms_and_watcher_picks_up_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn initial_symbol() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let server = McpServer::new();
+    let root_uri = format!("file://{}", repo.display());
+    let start = std::time::Instant::now();
+    let init_resp = server
+        .handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "initialize".to_string(),
+            params: Some(json!({ "rootUri": root_uri })),
+        })
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(init_resp.error.is_none(), "{init_resp:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "initialize took {elapsed:?}, expected <50ms"
+    );
+
+    // Wait briefly for the background sync + watcher to initialize, then write a new file.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::fs::write(
+        repo.join("src/added.rs"),
+        "pub fn watcher_discovered_symbol() -> bool { true }\n",
+    )
+    .unwrap();
+
+    // Poll up to 2s for the background watcher to index the new file into .lt/context.db.
+    let mut found = false;
+    for _ in 0..20 {
+        let resp = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(2)),
+                method: "tools/call".to_string(),
+                params: Some(json!({
+                    "name": "lt_find_symbols",
+                    "arguments": { "query": "watcher_discovered_symbol" }
+                })),
+            })
+            .unwrap();
+        let text = resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if text.contains("watcher_discovered_symbol") {
+            found = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(found, "background watcher did not index src/added.rs in time");
+}

@@ -561,6 +561,13 @@ impl SymbolIndex {
             .collect()
     }
 
+    pub(crate) fn legacy_file_records(&self) -> Vec<(String, ObjectHash, Language)> {
+        self.files
+            .iter()
+            .map(|(path, rec)| (path.clone(), rec.content_hash.clone(), rec.language))
+            .collect()
+    }
+
     /// Runs BM25 lexical search across all indexed symbols, returning deterministic ranked hits.
     pub fn search_symbols(&self, query: &str, limit: usize) -> Vec<SymbolSearchHit> {
         if limit == 0 || self.symbols.is_empty() {

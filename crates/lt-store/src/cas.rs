@@ -44,6 +44,9 @@ pub enum StoreError {
     #[error("workspace '{0}' has no previous operation to undo")]
     NothingToUndo(String),
 
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
     #[error("workspace '{0}' is unverified and cannot be promoted to a protected branch (run `lt verify {0}` first)")]
     UnverifiedWorkspace(String),
 

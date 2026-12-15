@@ -1,5 +1,6 @@
 pub mod cas;
 mod codec;
+pub mod context_db;
 pub mod index;
 pub mod rebase;
 pub mod workspace;
