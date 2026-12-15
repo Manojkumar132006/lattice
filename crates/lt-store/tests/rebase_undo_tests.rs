@@ -133,3 +133,56 @@ fn cross_branch_workspace_merge_resolves_common_base_and_merges_symbols() {
     assert!(merged_text.contains("false"));
     assert!(merged_text.contains("42"));
 }
+
+#[test]
+fn workspace_store_diff_workspace_computes_cross_file_blast_radius_and_tree_diff() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/math.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app.rs"),
+        "pub fn run() -> i32 { add(1, 2) }\n",
+    )
+    .unwrap();
+
+    let store = WorkspaceStore::open(root.join(".lt")).unwrap();
+    let ws = store.create_workspace(root, "dev", None).unwrap();
+
+    fs::write(
+        root.join("src/math.rs"),
+        "pub fn add(a: i32, b: i32, c: i32) -> i32 { a + b + c }\n",
+    )
+    .unwrap();
+    let updated = store.record_snapshot(root, "dev", "change sig").unwrap();
+
+    // 1. Structural TokenNode::Tree diff (Ticket #44)
+    let tree_diff = store
+        .diff_trees(&ws.base_tree, &updated.head_tree)
+        .unwrap();
+    assert_eq!(tree_diff.upserts.len(), 1);
+    assert_eq!(tree_diff.upserts[0].0, "src/math.rs");
+    assert!(tree_diff.deletes.is_empty());
+
+    // 2. Workspace-level SemanticDiff + cross-file Blast Radius (Ticket #43)
+    let report = store.diff_workspace("dev").unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert!(
+        report.changes[0]
+            .impacted_callers
+            .iter()
+            .any(|c| c.contains("run")),
+        "expected cross-file caller `run`, got {:?}",
+        report.changes[0].impacted_callers
+    );
+
+    // 3. Cached SymbolIndex queries via WorkspaceStore (Ticket #45)
+    let combined = store.search_symbols_combined("add", 10).unwrap();
+    assert!(combined.iter().any(|s| s.symbol.name == "add"));
+    assert!(!store.all_symbols().unwrap().is_empty());
+    assert!(!store.all_edges().unwrap().is_empty());
+}

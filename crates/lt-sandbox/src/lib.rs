@@ -1,9 +1,9 @@
-use lt_core::{AgentWorkspace, ObjectHash, PromotionGate, TokenNode};
+use lt_core::{AgentWorkspace, ObjectHash, PromotionGate};
 use lt_store::{hash_bytes, StoreError, WorkspaceStore};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -51,6 +51,51 @@ pub struct SandboxResult {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
+    pub fallback_warning: Option<String>,
+}
+
+/// Output captured from a subprocess invocation behind `CommandRunner`.
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Port for running external verification/container commands, enabling deterministic
+/// in-memory test adapters without a live Docker daemon.
+pub trait CommandRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        current_dir: Option<&Path>,
+    ) -> Result<CommandOutput, SandboxError>;
+}
+
+/// Production `CommandRunner` adapter backed by `std::process::Command`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsCommandRunner;
+
+impl CommandRunner for OsCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        current_dir: Option<&Path>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        if let Some(dir) = current_dir {
+            cmd.current_dir(dir);
+        }
+        let output = cmd.output()?;
+        Ok(CommandOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        })
+    }
 }
 
 /// Pluggable sandbox execution backend (local CoW, OverlayFS, or OCI/Devcontainer).
@@ -165,141 +210,6 @@ fn clone_dir_cow_fast(
     }
     let report = clone_dir_cow_with_options(src, dst, allow_fallback, force_fallback)?;
     Ok((report.used_cow, report.fallback_warning))
-}
-
-#[derive(Default)]
-struct TreeFileDiff {
-    upserts: Vec<(String, ObjectHash)>,
-    deletes: Vec<String>,
-}
-
-fn is_cas_tree_node(store: &WorkspaceStore, hash: &ObjectHash) -> bool {
-    let maybe_tree = match store.cas().object_file_path(hash) {
-        Ok(path) if path.exists() => {
-            let mut is_tree = false;
-            if let Ok(mut f) = fs::File::open(&path) {
-                use std::io::Read;
-                let mut prefix = [0u8; 8];
-                if let Ok(n) = f.read(&mut prefix) {
-                    is_tree = n == 8 && &prefix == b"{\"Tree\":";
-                }
-            }
-            is_tree
-        }
-        _ => true,
-    };
-    maybe_tree && matches!(store.cas().get_json::<TokenNode>(hash), Ok(TokenNode::Tree { .. }))
-}
-
-fn collect_subtree_entries(
-    store: &WorkspaceStore,
-    hash: &ObjectHash,
-    prefix: &str,
-    out: &mut Vec<(String, ObjectHash)>,
-) -> Result<(), StoreError> {
-    if is_cas_tree_node(store, hash) {
-        if let TokenNode::Tree { entries } = store.cas().get_json::<TokenNode>(hash)? {
-            for (name, child_hash) in entries {
-                let rel = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                collect_subtree_entries(store, &child_hash, &rel, out)?;
-            }
-            return Ok(());
-        }
-    }
-    if !prefix.is_empty() {
-        out.push((prefix.to_string(), hash.clone()));
-    }
-    Ok(())
-}
-
-fn diff_tree_nodes(
-    store: &WorkspaceStore,
-    base_hash: &ObjectHash,
-    head_hash: &ObjectHash,
-    prefix: &str,
-    diff: &mut TreeFileDiff,
-) -> Result<(), StoreError> {
-    if base_hash == head_hash {
-        return Ok(());
-    }
-
-    let base_is_tree = is_cas_tree_node(store, base_hash);
-    let head_is_tree = is_cas_tree_node(store, head_hash);
-
-    match (base_is_tree, head_is_tree) {
-        (true, true) => {
-            let TokenNode::Tree {
-                entries: base_entries,
-            } = store.cas().get_json::<TokenNode>(base_hash)?
-            else {
-                return Ok(());
-            };
-            let TokenNode::Tree {
-                entries: head_entries,
-            } = store.cas().get_json::<TokenNode>(head_hash)?
-            else {
-                return Ok(());
-            };
-
-            let mut all_names: BTreeMap<&str, (Option<&ObjectHash>, Option<&ObjectHash>)> =
-                BTreeMap::new();
-            for (name, hash) in &base_entries {
-                all_names.entry(name.as_str()).or_default().0 = Some(hash);
-            }
-            for (name, hash) in &head_entries {
-                all_names.entry(name.as_str()).or_default().1 = Some(hash);
-            }
-
-            for (name, (b_opt, h_opt)) in all_names {
-                let rel = if prefix.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                match (b_opt, h_opt) {
-                    (Some(b), Some(h)) => {
-                        if b != h {
-                            diff_tree_nodes(store, b, h, &rel, diff)?;
-                        }
-                    }
-                    (Some(b), None) => {
-                        let mut removed = Vec::new();
-                        collect_subtree_entries(store, b, &rel, &mut removed)?;
-                        diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
-                    }
-                    (None, Some(h)) => {
-                        collect_subtree_entries(store, h, &rel, &mut diff.upserts)?;
-                    }
-                    (None, None) => {}
-                }
-            }
-        }
-        (true, false) => {
-            let mut removed = Vec::new();
-            collect_subtree_entries(store, base_hash, prefix, &mut removed)?;
-            diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
-            if !prefix.is_empty() {
-                diff.upserts.push((prefix.to_string(), head_hash.clone()));
-            }
-        }
-        (false, true) => {
-            if !prefix.is_empty() {
-                diff.deletes.push(prefix.to_string());
-            }
-            collect_subtree_entries(store, head_hash, prefix, &mut diff.upserts)?;
-        }
-        (false, false) => {
-            if !prefix.is_empty() {
-                diff.upserts.push((prefix.to_string(), head_hash.clone()));
-            }
-        }
-    }
-
-    Ok(())
 }
 
 fn write_cas_blob_cow(
@@ -535,9 +445,6 @@ pub fn clone_dir_cow_with_options(
     }
 
     let used_cow = fallback_files == 0 && !force_fallback;
-    if let Some(ref warn) = first_warning {
-        eprintln!("WARNING: lt-sandbox: {warn} (copied {fallback_files} file(s))");
-    }
 
     Ok(CowCloneReport {
         files_cloned,
@@ -664,14 +571,7 @@ impl SandboxBackend for LocalCowBackend {
 
         // 2. Overlay only modified, added, or deleted files between `base_tree` and `head_tree`.
         if workspace.head_tree != workspace.base_tree {
-            let mut diff = TreeFileDiff::default();
-            diff_tree_nodes(
-                store,
-                &workspace.base_tree,
-                &workspace.head_tree,
-                "",
-                &mut diff,
-            )?;
+            let diff = store.diff_trees(&workspace.base_tree, &workspace.head_tree)?;
 
             for rel_path in diff.deletes {
                 let target = root_dir.join(&rel_path);
@@ -737,9 +637,6 @@ impl SandboxBackend for LocalCowBackend {
                 "CoW clone unavailable; fell back to full byte copy".to_string(),
             );
         }
-        if let Some(ref warn) = fallback_warning {
-            eprintln!("WARNING: lt-sandbox ({}): {warn}", self.name());
-        }
 
         Ok(SandboxHandle {
             sandbox_id,
@@ -753,26 +650,17 @@ impl SandboxBackend for LocalCowBackend {
     fn exec(&self, handle: &SandboxHandle, command: &str) -> Result<SandboxResult, SandboxError> {
         let t0 = Instant::now();
         #[cfg(unix)]
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&handle.root_dir)
-            .output()?;
+        let out = OsCommandRunner.run("sh", &["-c", command], Some(&handle.root_dir))?;
         #[cfg(windows)]
-        let output = Command::new("cmd")
-            .arg("/C")
-            .arg(command)
-            .current_dir(&handle.root_dir)
-            .output()?;
+        let out = OsCommandRunner.run("cmd", &["/C", command], Some(&handle.root_dir))?;
 
-        let duration_ms = t0.elapsed().as_millis() as u64;
-        let exit_code = output.status.code().unwrap_or(-1);
         Ok(SandboxResult {
-            passed: output.status.success(),
-            exit_code,
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            duration_ms,
+            passed: out.exit_code == 0,
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            fallback_warning: handle.fallback_warning.clone(),
         })
     }
 
@@ -784,16 +672,30 @@ impl SandboxBackend for LocalCowBackend {
     }
 }
 
-/// OCI / Devcontainer adapter stub for containerized verification.
-#[derive(Debug, Clone)]
+/// OCI / Devcontainer adapter for containerized verification.
+#[derive(Clone)]
 pub struct OciSandboxBackend {
     pub image: String,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl std::fmt::Debug for OciSandboxBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OciSandboxBackend")
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 impl OciSandboxBackend {
     pub fn new(image: impl Into<String>) -> Self {
+        Self::with_runner(image, Arc::new(OsCommandRunner))
+    }
+
+    pub fn with_runner(image: impl Into<String>, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             image: image.into(),
+            runner,
         }
     }
 }
@@ -815,18 +717,19 @@ impl SandboxBackend for OciSandboxBackend {
     }
 
     fn exec(&self, handle: &SandboxHandle, command: &str) -> Result<SandboxResult, SandboxError> {
-        let has_docker = Command::new("docker")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let has_docker = self
+            .runner
+            .run("docker", &["--version"], None)
+            .is_ok_and(|o| o.exit_code == 0);
         if !has_docker {
             return Err(SandboxError::BackendUnavailable("oci-container"));
         }
 
         let t0 = Instant::now();
         let mount = format!("{}:/workspace", handle.root_dir.display());
-        let output = Command::new("docker")
-            .args([
+        let out = self.runner.run(
+            "docker",
+            &[
                 "run",
                 "--rm",
                 "-v",
@@ -837,16 +740,16 @@ impl SandboxBackend for OciSandboxBackend {
                 "sh",
                 "-c",
                 command,
-            ])
-            .output()?;
-        let duration_ms = t0.elapsed().as_millis() as u64;
-        let exit_code = output.status.code().unwrap_or(-1);
+            ],
+            None,
+        )?;
         Ok(SandboxResult {
-            passed: output.status.success(),
-            exit_code,
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            duration_ms,
+            passed: out.exit_code == 0,
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            fallback_warning: handle.fallback_warning.clone(),
         })
     }
 

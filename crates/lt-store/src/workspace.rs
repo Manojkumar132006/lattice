@@ -11,7 +11,7 @@ use lt_core::{
     AgentWorkspace, Language, ObjectHash, Operation, OperationKind, PromotionGate, TokenNode,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,13 @@ struct ProcessedFile {
     rel_path: String,
     stat_entry: StatEntry,
     fresh: Option<FreshFileData>,
+}
+
+/// Structural diff between two `TokenNode::Tree` roots, skipping identical subtrees in $O(1)$.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TreeFileDiff {
+    pub upserts: Vec<(String, ObjectHash)>,
+    pub deletes: Vec<String>,
 }
 
 /// Manages isolated `AgentWorkspace` pointer files under `.lt/workspaces/`,
@@ -537,6 +544,40 @@ impl WorkspaceStore {
         self.with_cached_index(|idx| idx.find_callees(symbol_id))
     }
 
+    /// Returns all indexed symbols across the repository from the cached `SymbolIndex`.
+    pub fn all_symbols(&self) -> Result<Vec<lt_core::Symbol>, StoreError> {
+        self.with_cached_index(|idx| idx.all_symbols())
+    }
+
+    /// Returns all indexed call edges across the repository from the cached `SymbolIndex`.
+    pub fn all_edges(&self) -> Result<Vec<CallEdge>, StoreError> {
+        self.with_cached_index(|idx| idx.all_edges())
+    }
+
+    /// Combines exact-name matches first, then BM25 lexical hits (deduped by symbol ID),
+    /// using the in-memory cached `SymbolIndex`.
+    pub fn search_symbols_combined(
+        &self,
+        query: &str,
+        bm25_limit: usize,
+    ) -> Result<Vec<IndexedSymbol>, StoreError> {
+        self.with_cached_index(|idx| {
+            let mut seen = BTreeSet::new();
+            let mut matches = Vec::new();
+            for entry in idx.find_symbols_by_name(query) {
+                if seen.insert(entry.symbol.id.clone()) {
+                    matches.push(entry);
+                }
+            }
+            for hit in idx.search_symbols(query, bm25_limit) {
+                if seen.insert(hit.entry.symbol.id.clone()) {
+                    matches.push(hit.entry);
+                }
+            }
+            matches
+        })
+    }
+
     fn scan_dir_tree(
         root: &Path,
         current: &Path,
@@ -816,47 +857,158 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    fn is_cas_tree_node(&self, hash: &ObjectHash) -> bool {
+        let maybe_tree = match self.cas.object_file_path(hash) {
+            Ok(path) if path.exists() => {
+                let mut is_tree = false;
+                if let Ok(mut f) = fs::File::open(&path) {
+                    use std::io::Read;
+                    let mut prefix = [0u8; 8];
+                    if let Ok(n) = f.read(&mut prefix) {
+                        is_tree = n == 8 && &prefix == b"{\"Tree\":";
+                    }
+                }
+                is_tree
+            }
+            _ => true,
+        };
+        maybe_tree && matches!(self.cas.get_json::<TokenNode>(hash), Ok(TokenNode::Tree { .. }))
+    }
+
     fn collect_tree_blobs(
         &self,
         hash: &ObjectHash,
         prefix: &str,
         out: &mut BTreeMap<String, ObjectHash>,
     ) -> Result<(), StoreError> {
-        let node: TokenNode = self.cas.get_json(hash)?;
-        if let TokenNode::Tree { entries } = node {
-            for (name, child_hash) in entries {
-                let rel = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                // Try reading as a nested Tree; if it's raw blob bytes, record it as a file.
-                // Peek the first 8 bytes on loose CAS objects so we skip SHA-256 + JSON
-                // deserialization for source blobs.
-                let maybe_tree = match self.cas.object_file_path(&child_hash) {
-                    Ok(path) if path.exists() => {
-                        let mut is_tree = false;
-                        if let Ok(mut f) = fs::File::open(&path) {
-                            use std::io::Read;
-                            let mut prefix = [0u8; 8];
-                            if let Ok(n) = f.read(&mut prefix) {
-                                is_tree = n == 8 && &prefix == b"{\"Tree\":";
-                            }
-                        }
-                        is_tree
-                    }
-                    _ => true,
-                };
-                if maybe_tree {
-                    if let Ok(TokenNode::Tree { .. }) = self.cas.get_json::<TokenNode>(&child_hash)
-                    {
-                        self.collect_tree_blobs(&child_hash, &rel, out)?;
-                        continue;
-                    }
+        let mut entries = Vec::new();
+        self.collect_subtree_entries(hash, prefix, &mut entries)?;
+        for (rel, child_hash) in entries {
+            out.insert(rel, child_hash);
+        }
+        Ok(())
+    }
+
+    /// Computes a structural diff (`upserts` and `deletes`) between two `TokenNode::Tree` roots,
+    /// skipping identical subtrees in $O(1)$ without unpacking unchanged directories.
+    pub fn diff_trees(
+        &self,
+        base_tree: &ObjectHash,
+        head_tree: &ObjectHash,
+    ) -> Result<TreeFileDiff, StoreError> {
+        let mut diff = TreeFileDiff::default();
+        self.diff_tree_nodes(base_tree, head_tree, "", &mut diff)?;
+        Ok(diff)
+    }
+
+    fn collect_subtree_entries(
+        &self,
+        hash: &ObjectHash,
+        prefix: &str,
+        out: &mut Vec<(String, ObjectHash)>,
+    ) -> Result<(), StoreError> {
+        if self.is_cas_tree_node(hash) {
+            if let TokenNode::Tree { entries } = self.cas.get_json::<TokenNode>(hash)? {
+                for (name, child_hash) in entries {
+                    let rel = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    self.collect_subtree_entries(&child_hash, &rel, out)?;
                 }
-                out.insert(rel, child_hash);
+                return Ok(());
             }
         }
+        if !prefix.is_empty() {
+            out.push((prefix.to_string(), hash.clone()));
+        }
+        Ok(())
+    }
+
+    fn diff_tree_nodes(
+        &self,
+        base_hash: &ObjectHash,
+        head_hash: &ObjectHash,
+        prefix: &str,
+        diff: &mut TreeFileDiff,
+    ) -> Result<(), StoreError> {
+        if base_hash == head_hash {
+            return Ok(());
+        }
+
+        let base_is_tree = self.is_cas_tree_node(base_hash);
+        let head_is_tree = self.is_cas_tree_node(head_hash);
+
+        match (base_is_tree, head_is_tree) {
+            (true, true) => {
+                let TokenNode::Tree {
+                    entries: base_entries,
+                } = self.cas.get_json::<TokenNode>(base_hash)?
+                else {
+                    return Ok(());
+                };
+                let TokenNode::Tree {
+                    entries: head_entries,
+                } = self.cas.get_json::<TokenNode>(head_hash)?
+                else {
+                    return Ok(());
+                };
+
+                let mut all_names: BTreeMap<&str, (Option<&ObjectHash>, Option<&ObjectHash>)> =
+                    BTreeMap::new();
+                for (name, hash) in &base_entries {
+                    all_names.entry(name.as_str()).or_default().0 = Some(hash);
+                }
+                for (name, hash) in &head_entries {
+                    all_names.entry(name.as_str()).or_default().1 = Some(hash);
+                }
+
+                for (name, (b_opt, h_opt)) in all_names {
+                    let rel = if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    match (b_opt, h_opt) {
+                        (Some(b), Some(h)) => {
+                            if b != h {
+                                self.diff_tree_nodes(b, h, &rel, diff)?;
+                            }
+                        }
+                        (Some(b), None) => {
+                            let mut removed = Vec::new();
+                            self.collect_subtree_entries(b, &rel, &mut removed)?;
+                            diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
+                        }
+                        (None, Some(h)) => {
+                            self.collect_subtree_entries(h, &rel, &mut diff.upserts)?;
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            (true, false) => {
+                let mut removed = Vec::new();
+                self.collect_subtree_entries(base_hash, prefix, &mut removed)?;
+                diff.deletes.extend(removed.into_iter().map(|(p, _)| p));
+                if !prefix.is_empty() {
+                    diff.upserts.push((prefix.to_string(), head_hash.clone()));
+                }
+            }
+            (false, true) => {
+                if !prefix.is_empty() {
+                    diff.deletes.push(prefix.to_string());
+                }
+                self.collect_subtree_entries(head_hash, prefix, &mut diff.upserts)?;
+            }
+            (false, false) => {
+                if !prefix.is_empty() {
+                    diff.upserts.push((prefix.to_string(), head_hash.clone()));
+                }
+            }
+        }
+
         Ok(())
     }
 

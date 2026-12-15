@@ -42,6 +42,58 @@ pub struct InstallReport {
     pub command: String,
     pub targets: Vec<InstalledTarget>,
     pub hook_installed: Option<String>,
+    pub rules_installed: Vec<String>,
+}
+
+const LATTICE_RULE_MD: &str = r#"# Lattice (`lt`) Agent Rules
+
+Prefer Lattice MCP tools (`lt_find_symbols`, `lt_get_symbol_skeleton`, `lt_get_token_slice`, `lt_semantic_diff`) over reading whole source files or running raw grep:
+
+1. **Snapshot before edits:** Call `lt_workspace_snapshot` before editing code in an Agent Workspace.
+2. **Search & slice first:** Use `lt_find_symbols` to locate symbols, `lt_get_symbol_skeleton` to inspect file structure, and `lt_get_token_slice` to fetch only the target symbol body + immediate callers.
+3. **Verify before promoting:** Call `lt_workspace_verify` to run tests inside an isolated CoW sandbox before promoting changes.
+4. **Multi-project / global MCP:** Pass `repo_root` (absolute path to the active repository) if your MCP client does not advertise workspace roots.
+"#;
+
+fn resolve_lt_command(explicit: Option<&str>) -> String {
+    if let Some(cmd) = explicit {
+        return cmd.to_string();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy();
+        let is_cargo_test_bin = exe_str.contains("/target/debug/")
+            || exe_str.contains("\\target\\debug\\");
+        if !is_cargo_test_bin && exe.exists() {
+            return exe_str.into_owned();
+        }
+    }
+    "lt".to_string()
+}
+
+fn install_agent_rules(
+    agents: &[AgentTarget],
+    repo_root: &Path,
+    global: bool,
+    dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let mut installed = Vec::new();
+    for agent in agents {
+        let rule_path = match agent {
+            AgentTarget::Antigravity => Some(home_dir()?.join(".gemini/config/rules/lattice.md")),
+            AgentTarget::Claude => Some(if global {
+                home_dir()?.join(".claude/rules/lattice.md")
+            } else {
+                repo_root.join(".claude/rules/lattice.md")
+            }),
+            AgentTarget::Cursor if !global => Some(repo_root.join(".cursor/rules/lattice.mdc")),
+            _ => None,
+        };
+        if let Some(path) = rule_path {
+            let _ = write_if_changed(&path, LATTICE_RULE_MD, dry_run)?;
+            installed.push(path.display().to_string());
+        }
+    }
+    Ok(installed)
 }
 
 pub fn supported_agents_help() -> &'static str {
@@ -339,11 +391,13 @@ pub fn run_install(
     agent_name: &str,
     global: bool,
     custom_path: Option<&Path>,
-    bin_cmd: &str,
+    bin_cmd: Option<&str>,
     with_hook: bool,
     dry_run: bool,
     json_out: bool,
 ) -> Result<(), String> {
+    let resolved_bin = resolve_lt_command(bin_cmd);
+    let bin_cmd = resolved_bin.as_str();
     let target = parse_agent(agent_name)?;
     let agents: Vec<AgentTarget> = match target {
         AgentTarget::All => vec![
@@ -396,11 +450,18 @@ pub fn run_install(
         None
     };
 
+    let rules_installed = if custom_path.is_none() {
+        install_agent_rules(&agents, repo_root, global, dry_run)?
+    } else {
+        Vec::new()
+    };
+
     let report = InstallReport {
         dry_run,
         command: bin_cmd.to_string(),
         targets,
         hook_installed,
+        rules_installed,
     };
 
     if json_out {
@@ -413,6 +474,9 @@ pub fn run_install(
         for t in &report.targets {
             let status = if t.changed { "configured" } else { "up-to-date" };
             println!("{prefix}Installed Lattice MCP for {} -> {} ({status})", t.agent, t.path);
+        }
+        for rule in &report.rules_installed {
+            println!("{prefix}Installed Lattice agent rule -> {rule}");
         }
         if let Some(hook) = &report.hook_installed {
             println!("{prefix}Installed PreToolUse hook -> {hook}");
